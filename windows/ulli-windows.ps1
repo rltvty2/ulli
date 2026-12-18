@@ -504,6 +504,58 @@ exit
     }
 }
 
+function Get-FirmwareBootEntries {
+    # Parse `bcdedit /enum firmware /v` into objects (ID, Description, Device, Path).
+    # Locale-independent: the identifier is taken as the first "<key> {guid}" line of
+    # each block (its key is localized, e.g. "Bezeichner" on German Windows), while
+    # the description/device/path keys are not localized.
+    $entries = @()
+    $output = & bcdedit.exe /enum firmware /v 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Log-Message "bcdedit /enum firmware failed: $($output -join ' ')" -Error
+        return $entries
+    }
+    $blocks = (($output | ForEach-Object { "$_" }) -join "`n") -split "`n\s*`n"
+    foreach ($block in $blocks) {
+        $entry = [ordered]@{ ID = $null; Description = $null; Device = $null; Path = $null }
+        foreach ($line in ($block -split "`n")) {
+            if (-not $entry.ID -and $line -match '^\S+\s+(\{[0-9a-fA-F-]{36}\})\s*$') {
+                $entry.ID = $matches[1]
+            } elseif ($line -match '^description\s+(.+)$') {
+                $entry.Description = $matches[1].Trim()
+            } elseif ($line -match '^device\s+(.+)$') {
+                $entry.Device = $matches[1].Trim()
+            } elseif ($line -match '^path\s+(.+)$') {
+                $entry.Path = $matches[1].Trim()
+            }
+        }
+        if ($entry.ID) { $entries += [pscustomobject]$entry }
+    }
+    return $entries
+}
+
+function Remove-StaleBootEntries {
+    # Delete firmware boot entries left behind by earlier ULLI runs (same description).
+    # Such entries may point at a partition/bootloader that no longer exists, and
+    # firmware then silently falls back to Windows. Never touches Windows entries.
+    param([string]$Description)
+    try {
+        $stale = Get-FirmwareBootEntries | Where-Object {
+            $_.Description -eq $Description -and $_.Path -and
+            $_.Path -notmatch '\\EFI\\Microsoft\\'
+        }
+        foreach ($entry in $stale) {
+            Log-Message "Removing old boot entry '$($entry.Description)' [$($entry.ID)] ($($entry.Device) $($entry.Path))"
+            $out = & bcdedit.exe /delete $entry.ID 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Log-Message "  Could not remove $($entry.ID): $($out -join ' ')" -Error
+            }
+        }
+    } catch {
+        Log-Message "Could not check for old boot entries: $_" -Error
+    }
+}
+
 function New-UefiBootEntry {
     param(
         [string]$DistroName,
@@ -529,14 +581,20 @@ function New-UefiBootEntry {
             $r1 = Start-Process "bcdedit.exe" -ArgumentList "/set", $newGuid, "device", "partition=$DevicePartition" -Wait -PassThru -NoNewWindow
             $r2 = Start-Process "bcdedit.exe" -ArgumentList "/set", $newGuid, "path", $EfiPath -Wait -PassThru -NoNewWindow
             Start-Process "bcdedit.exe" -ArgumentList "/set", $newGuid, "description", "`"$DistroName`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue | Out-Null
+            # Put it first in the firmware BootOrder (persistent)
             $r3 = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "displayorder", $newGuid, "/addfirst" -Wait -PassThru -NoNewWindow
-            $r4 = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "default", $newGuid -Wait -PassThru -NoNewWindow
 
-            if ($r1.ExitCode -eq 0 -and $r2.ExitCode -eq 0 -and $r3.ExitCode -eq 0 -and $r4.ExitCode -eq 0) {
+            if ($r1.ExitCode -eq 0 -and $r2.ExitCode -eq 0 -and $r3.ExitCode -eq 0) {
+                # Also set BootNext (one-time) so the very next restart boots Linux even on
+                # firmware that re-sorts BootOrder. Not fatal if unsupported.
+                $r4 = Start-Process "bcdedit.exe" -ArgumentList "/set", "{fwbootmgr}", "bootsequence", $newGuid -Wait -PassThru -NoNewWindow
+                if ($r4.ExitCode -ne 0) {
+                    Log-Message "Could not set one-time BootNext (exit code $($r4.ExitCode)); relying on boot order" -Error
+                }
                 Log-Message "UEFI boot entry created and set as default!"
                 $bootCreated = $true
             } else {
-                Log-Message "Some bcdedit commands failed (exit codes: device=$($r1.ExitCode), path=$($r2.ExitCode), displayorder=$($r3.ExitCode), default=$($r4.ExitCode))" -Error
+                Log-Message "Some bcdedit commands failed (exit codes: device=$($r1.ExitCode), path=$($r2.ExitCode), displayorder=$($r3.ExitCode))" -Error
                 Start-Process "bcdedit.exe" -ArgumentList "/delete", $newGuid -Wait -NoNewWindow -ErrorAction SilentlyContinue
             }
         } else {
@@ -3014,10 +3072,18 @@ exit
             New-Item -Path $efiPath -ItemType Directory -Force
         }
 
-        # For wipe_disk on a secondary drive: install the bootloader into the
-        # Windows ESP so the firmware can boot it. (Skip if rEFInd handles booting.)
-        $script:WipeBootInstalled = $false
-        if ($selectedStrategy -eq "wipe_disk" -and -not ($useRefind -and $script:RefindDriveLetter)) {
+        # Install the bootloader into the Windows EFI System Partition (ESP) so
+        # the firmware boots it from a real ESP. Many firmwares (e.g. Lenovo
+        # IdeaPad/V-series with Insyde H2O) refuse to launch a boot entry that
+        # points to an ordinary data partition such as the FAT32 live partition:
+        # they skip it silently and fall through to Windows Boot Manager, even
+        # though the entry is first in the boot order. Used for wipe_disk and,
+        # when a boot entry will be created, for the shrink strategies too.
+        # (Skipped when rEFInd handles booting.)
+        $script:EspBootInstalled = $false
+        $script:EspRemoveLetter = $false
+        $needEspBoot = ($selectedStrategy -eq "wipe_disk") -or $autoRestartCheck.Checked
+        if ($needEspBoot -and -not ($useRefind -and $script:RefindDriveLetter)) {
             try {
                 Log-Message "Installing bootloader into Windows ESP..."
                 Set-Status "Installing bootloader into Windows ESP..."
@@ -3031,13 +3097,17 @@ exit
                 }
 
                 $winEspLetter = $winEspPart.DriveLetter
-                $removeLetter = $false
                 if (-not $winEspLetter) {
                     $winEspPart | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop
                     Start-Sleep -Seconds 2
                     $winEspPart = Get-Partition -DiskNumber $winEspPart.DiskNumber -PartitionNumber $winEspPart.PartitionNumber
                     $winEspLetter = $winEspPart.DriveLetter
-                    $removeLetter = $true
+                    if ($winEspLetter) {
+                        # Remember to remove the letter again once boot config is done
+                        $script:EspRemoveLetter = $true
+                        $script:EspLetter = $winEspLetter
+                        $script:EspPartition = $winEspPart
+                    }
                 }
 
                 if (-not $winEspLetter) {
@@ -3048,27 +3118,53 @@ exit
                 Log-Message "Windows ESP mounted at $winEspDrive"
 
                 $safeName = ($distroName -replace '[^a-zA-Z0-9]', '').Trim()
-                if (-not $safeName) { $safeName = "Linux" }
-                $script:WipeEspDistroDir = "\EFI\$safeName"
-                $distroEspDir = "$winEspDrive$($script:WipeEspDistroDir)"
-                New-Item -Path $distroEspDir -ItemType Directory -Force | Out-Null
+                if (-not $safeName -or $safeName -in @("Microsoft", "Boot")) { $safeName = "ULLI$safeName" }
+                $script:EspDistroDir = "\EFI\$safeName"
+                $distroEspDir = "$winEspDrive$($script:EspDistroDir)"
 
                 $sourceEfi = $script:NewDrive + "\EFI\BOOT"
-                if (Test-Path $sourceEfi) {
-                    robocopy $sourceEfi $distroEspDir /E /R:2 /W:2 /NP /NFL /NDL | Out-Null
-                    Log-Message "EFI\BOOT directory copied to $distroEspDir"
-                } else {
+                if (-not (Test-Path $sourceEfi)) {
                     throw "No EFI\BOOT directory found on $($script:NewDrive)"
                 }
+                $grubSources = @("boot\grub", "boot\grub2") |
+                    ForEach-Object { Join-Path $script:NewDrive $_ } |
+                    Where-Object { Test-Path $_ }
 
-                foreach ($grubDir in @("boot\grub", "boot\grub2")) {
-                    $srcGrub = Join-Path $script:NewDrive $grubDir
-                    if (Test-Path $srcGrub) {
-                        $dstGrub = Join-Path $distroEspDir $grubDir
-                        New-Item -Path $dstGrub -ItemType Directory -Force | Out-Null
-                        robocopy $srcGrub $dstGrub /E /R:2 /W:2 /NP /NFL /NDL | Out-Null
-                        Log-Message "Copied $grubDir to ESP"
+                # Remove leftovers from a previous ULLI run so stale files/configs aren't reused
+                if (Test-Path $distroEspDir) {
+                    Log-Message "Removing previous $($script:EspDistroDir) from ESP"
+                    Remove-Item -Path $distroEspDir -Recurse -Force -ErrorAction Stop
+                }
+
+                # Make sure the ESP has room (keep headroom for Windows updates)
+                $neededBytes = (Get-ChildItem -Path (@($sourceEfi) + @($grubSources)) -Recurse -File -ErrorAction SilentlyContinue |
+                    Measure-Object -Property Length -Sum).Sum
+                $espFree = (Get-Volume -DriveLetter $winEspLetter -ErrorAction Stop).SizeRemaining
+                $headroom = 30MB
+                if (($neededBytes + $headroom) -gt $espFree) {
+                    throw ("Not enough free space in ESP (need {0:N1} MB + {1} MB headroom, have {2:N1} MB)" -f ($neededBytes / 1MB), ($headroom / 1MB), ($espFree / 1MB))
+                }
+
+                New-Item -Path $distroEspDir -ItemType Directory -Force | Out-Null
+                robocopy $sourceEfi $distroEspDir /E /R:2 /W:2 /NP /NFL /NDL | Out-Null
+                if ($LASTEXITCODE -ge 8) {
+                    throw "robocopy failed copying EFI\BOOT to ESP (exit code $LASTEXITCODE)"
+                }
+                Log-Message "EFI\BOOT directory copied to $distroEspDir"
+
+                # shim named BOOTx64.EFI hands off to fbx64.efi (fallback) when it
+                # sits next to it; that only makes sense in \EFI\BOOT, so drop it.
+                Remove-Item -Path "$distroEspDir\fbx64.efi" -Force -ErrorAction SilentlyContinue
+
+                foreach ($srcGrub in $grubSources) {
+                    $grubDir = $srcGrub.Substring($script:NewDrive.Length).TrimStart('\')
+                    $dstGrub = Join-Path $distroEspDir $grubDir
+                    New-Item -Path $dstGrub -ItemType Directory -Force | Out-Null
+                    robocopy $srcGrub $dstGrub /E /R:2 /W:2 /NP /NFL /NDL | Out-Null
+                    if ($LASTEXITCODE -ge 8) {
+                        throw "robocopy failed copying $grubDir to ESP (exit code $LASTEXITCODE)"
                     }
+                    Log-Message "Copied $grubDir to ESP"
                 }
 
                 $liveLabel = $script:VolumeLabel
@@ -3101,30 +3197,22 @@ exit
                 }
                 Log-Message "Patched $patchedCount config file(s) in ESP"
 
-                $script:WipeEfiName = "BOOTx64.EFI"
-                foreach ($candidate in @("shimx64.efi", "grubx64.efi")) {
+                $script:EspEfiName = "BOOTx64.EFI"
+                foreach ($candidate in @("shimx64.efi", "BOOTx64.EFI", "grubx64.efi")) {
                     if (Test-Path "$distroEspDir\$candidate") {
-                        $script:WipeEfiName = $candidate
+                        $script:EspEfiName = $candidate
                         break
                     }
                 }
-                Log-Message "Boot binary: $($script:WipeEfiName)"
+                Log-Message "Boot binary: $($script:EspEfiName)"
 
-                $script:WipeWinEspDrive = $winEspDrive
-                $script:WipeBootInstalled = $true
+                $script:EspDrive = $winEspDrive
+                $script:EspBootInstalled = $true
 
-                if ($removeLetter -and $winEspLetter) {
-                    $script:WipeEspRemoveLetter = $true
-                    $script:WipeEspLetter = $winEspLetter
-                    $script:WipeEspPartition = $winEspPart
-                } else {
-                    $script:WipeEspRemoveLetter = $false
-                }
-
-                Log-Message "Bootloader installed to Windows ESP at $($script:WipeEspDistroDir)"
+                Log-Message "Bootloader installed to Windows ESP at $($script:EspDistroDir)"
             } catch {
                 Log-Message "Failed to install bootloader to Windows ESP: $_" -Error
-                Log-Message "You may need to configure boot manually in UEFI/BIOS settings" -Error
+                Log-Message "Falling back to booting directly from the $($script:NewDrive) partition (may not work on all firmware)" -Error
             }
         }
 
@@ -3136,6 +3224,7 @@ exit
                 if ($useRefind -and $script:RefindDriveLetter) {
                     # rEFInd boot entry - point to the rEFInd partition
                     Log-Message "Creating UEFI boot entry for rEFInd..."
+                    Remove-StaleBootEntries -Description "rEFInd - ULLI"
                     $refindDrive = "$($script:RefindDriveLetter):"
                     $bootCreated = New-UefiBootEntry -DistroName "rEFInd - ULLI" `
                         -DevicePartition $refindDrive -EfiPath "\EFI\BOOT\BOOTx64.EFI"
@@ -3147,96 +3236,33 @@ exit
                         Log-Message "You will need to select 'rEFInd - ULLI' manually in UEFI/BIOS boot menu" -Error
                     }
                 } else {
-                    # Standard boot entry (no rEFInd)
-                    $bcdeditOutput = bcdedit /enum firmware 2>&1
-                    $lines = $bcdeditOutput
+                    # Standard boot entry (no rEFInd).
+                    # Always create a fresh entry. Re-using an existing entry by
+                    # keyword (or the generic "UEFI OS" entry, which usually points
+                    # at \EFI\BOOT\BOOTX64.EFI on the Windows ESP = Windows itself)
+                    # left Windows booting, or a stale entry from an earlier run
+                    # pointing at a partition that no longer has the bootloader.
+                    Remove-StaleBootEntries -Description $distroName
 
-                    $bootEntries = @()
-                    $currentEntry = $null
-
-                    foreach ($line in $lines) {
-                        if ($line -match '^Firmware Application \(') {
-                            if ($currentEntry) {
-                                $bootEntries += $currentEntry
-                            }
-                            $currentEntry = @{}
-                        }
-                        elseif ($line -match '^identifier\s+(.+)$') {
-                            if ($currentEntry) {
-                                $currentEntry.ID = $matches[1].Trim()
-                            }
-                        }
-                        elseif ($line -match '^description\s+(.+)$') {
-                            if ($currentEntry) {
-                                $currentEntry.Description = $matches[1].Trim()
-                            }
-                        }
-                    }
-                    if ($currentEntry) {
-                        $bootEntries += $currentEntry
+                    $bootCreated = $false
+                    if ($script:EspBootInstalled) {
+                        $espEfiPath = "$($script:EspDistroDir)\$($script:EspEfiName)"
+                        Log-Message "Creating firmware boot entry on Windows ESP: $espEfiPath"
+                        $bootCreated = New-UefiBootEntry -DistroName $distroName `
+                            -DevicePartition $script:EspDrive -EfiPath $espEfiPath
                     }
 
-                    Log-Message "Found $($bootEntries.Count) firmware boot entries:"
-                    foreach ($entry in $bootEntries) {
-                        Log-Message "  $($entry.Description) [$($entry.ID)]"
+                    if (-not $bootCreated) {
+                        $bootDeviceDrive = $script:NewDrive
+                        Log-Message "Creating firmware boot entry on partition: $bootDeviceDrive"
+                        $bootCreated = New-UefiBootEntry -DistroName $distroName `
+                            -DevicePartition $bootDeviceDrive -EfiPath "\EFI\BOOT\BOOTx64.EFI"
                     }
 
-                    $distroKeyword = $distro.Keyword
-
-                    $targetEntry = $null
-
-                    $targetEntry = $bootEntries | Where-Object { $_.Description -like "*$distroKeyword*" } | Select-Object -First 1
-                    if ($targetEntry) {
-                        Log-Message "Found existing boot entry for '$distroKeyword'"
-                    }
-
-                    if (-not $targetEntry) {
-                        $targetEntry = $bootEntries | Where-Object { $_.Description -like '*UEFI OS*' } | Select-Object -First 1
-                        if ($targetEntry) {
-                            Log-Message "Found generic 'UEFI OS' boot entry"
-                        }
-                    }
-
-                    if ($targetEntry) {
-                        Log-Message "Setting boot priority to: $($targetEntry.Description) [$($targetEntry.ID)]"
-
-                        $process = Start-Process -FilePath "bcdedit.exe" `
-                            -ArgumentList "/set", "{fwbootmgr}", "default", $targetEntry.ID `
-                            -Wait -PassThru -NoNewWindow
-
-                        if ($process.ExitCode -eq 0) {
-                            Log-Message "UEFI boot priority set successfully!"
-                        } else {
-                            Log-Message "bcdedit /set default returned exit code $($process.ExitCode)" -Error
-                        }
-                    } else {
-                        Log-Message "No existing boot entry found for $distroName"
-                        Log-Message "Creating new UEFI firmware boot entry..."
-                        $bootCreated = $false
-
-                        if ($script:WipeBootInstalled) {
-                            Log-Message "Creating firmware boot entry (Windows ESP)..."
-                            $wipeEfiPath = "$($script:WipeEspDistroDir)\$($script:WipeEfiName)"
-                            $bootCreated = New-UefiBootEntry -DistroName $distroName `
-                                -DevicePartition $script:WipeWinEspDrive -EfiPath $wipeEfiPath
-
-                            # Clean up ESP drive letter if we assigned it
-                            if ($script:WipeEspRemoveLetter -and $script:WipeEspLetter) {
-                                $script:WipeEspPartition | Remove-PartitionAccessPath -AccessPath "$($script:WipeEspLetter):\" -ErrorAction SilentlyContinue
-                            }
-                        } else {
-                            $bootDeviceDrive = $script:NewDrive
-                            Log-Message "Boot entry will point to partition: $bootDeviceDrive"
-                            Log-Message "Attempting bcdedit /copy method..."
-                            $bootCreated = New-UefiBootEntry -DistroName $distroName `
-                                -DevicePartition $bootDeviceDrive -EfiPath "\EFI\BOOT\BOOTx64.EFI"
-                        }
-
-                        if (-not $bootCreated) {
-                            Log-Message "Could not create UEFI boot entry automatically" -Error
-                            Log-Message "You will need to set boot priority manually in UEFI/BIOS settings" -Error
-                            Log-Message "Or use the one-time boot menu (usually F12) to select the $distroName partition" -Error
-                        }
+                    if (-not $bootCreated) {
+                        Log-Message "Could not create UEFI boot entry automatically" -Error
+                        Log-Message "You will need to set boot priority manually in UEFI/BIOS settings" -Error
+                        Log-Message "Or use the one-time boot menu (usually F12) to select the $distroName partition" -Error
                     }
                 }
             }
@@ -3244,6 +3270,12 @@ exit
                 Log-Message "Error configuring UEFI boot: $_" -Error
                 Log-Message "You may need to set boot priority manually in UEFI/BIOS settings" -Error
             }
+        }
+
+        # Clean up the ESP drive letter if we assigned it
+        if ($script:EspRemoveLetter -and $script:EspLetter) {
+            $script:EspPartition | Remove-PartitionAccessPath -AccessPath "$($script:EspLetter):\" -ErrorAction SilentlyContinue
+            $script:EspRemoveLetter = $false
         }
 
         # Success
