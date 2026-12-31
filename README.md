@@ -45,15 +45,15 @@ ULLI includes an option to install the boot manager rEFInd (https://www.rodsbook
 
 - You may have to disable bitlocker/decrypt your hard drive to use this software. Windows 11 also encrypts new partitions by itself; ULLI decrypts the boot partition it creates, because boot loaders cannot read it otherwise. Your Windows drive stays as it is.
 
-- You may have to disable Secure Boot in the BIOS depending on your computer. Linux Mint 27 and CurcumaOS start with Secure Boot on if the firmware trusts the certificate "Microsoft Corporation UEFI CA 2011". Some newer laptops don't, or have it switched off under a name like "Microsoft 3rd Party UEFI CA". ULLI checks this first and changes nothing if the system could not start. Save your BitLocker recovery key before you change such a setting.
+- You may have to disable Secure Boot in the BIOS depending on your computer. Linux Mint 27 starts with Secure Boot on if the firmware trusts the certificate "Microsoft Corporation UEFI CA 2011". Some newer laptops don't, or have it switched off under a name like "Microsoft 3rd Party UEFI CA". ULLI checks this first and changes nothing if the system could not start. Save your BitLocker recovery key before you change such a setting.
 
-- ULLI offers two choices: **Linux Mint 27 Cinnamon**, installed completely from ULLI, or **Use existing ISO file** for everything else. With the second one, select a file you already have, for example Fedora, Ubuntu, Kubuntu, Debian Live or CurcumaOS. Fedora images need different start options; ULLI recognizes them by their contents, whatever the file is called.
+- ULLI offers two choices: **Linux Mint 27 Cinnamon**, installed completely from ULLI, or **Use existing ISO file** for everything else. With the second one, select a file you already have, for example Fedora, Ubuntu, Kubuntu, or Debian Live. Fedora images need different start options; ULLI recognizes them by their contents, whatever the file is called.
 
 - ulli attempts to set Linux as the default boot entry automatically, but this doesn't work on all systems. You may have to select Linux as the default boot option in the BIOS. The BIOS is accessible during startup by pressing F2, DEL, F10, ESC, F1, F12, or F11. Refer to your PC or motherboard's documentation for more information.
 
 ---
 
-## Linux Mint 27 and CurcumaOS: complete installation from ULLI
+## Linux Mint 27: complete installation from ULLI
 
 These two need no live system and no second installer. ULLI asks for your name, user name, password, language, time zone, keyboard and file system, shows the disk plan, and installs the finished system.
 
@@ -63,8 +63,6 @@ These two need no live system and no second installer. ULLI asks for your name, 
 The suggested file system is btrfs, with a swap file; ext4 can be chosen as well. ULLI only passes on a hash of your password, never the password itself. UEFI is required.
 
 **Linux Mint 27** uses the original, unmodified `linuxmint-27-cinnamon-64bit.iso`. ULLI downloads it, or uses the file if it is next to ULLI or in your Downloads folder. The image already contains the engine of Mint's own installer; ULLI brings a small program that runs it without questions. To start Mint 27 as a live system instead, select the file with "Use existing ISO file".
-
-**CurcumaOS** is installed the same way: select `curcumaos-1.0-cinnamon-64bit.iso` with "Use existing ISO file".
 
 ### Erasing the entire disk, including the system you are using
 
