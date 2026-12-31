@@ -3,11 +3,15 @@
 Linux-to-Linux Installer
 A GUI tool to install a second Linux distribution alongside an existing one.
 
-Supported targets: Linux Mint 22.3, Ubuntu 24.04.4, Kubuntu 24.04.4,
-                   Debian Live 13.3.0 KDE, Fedora 43 KDE
+Supported targets: Linux Mint 27, or an ISO file you already have (Fedora, Ubuntu, Debian, CachyOS,
+                   CurcumaOS and other live systems)
 
 Filesystem strategy:
   - btrfs:  Shrink the existing partition and install into new unallocated space
+
+Linux Mint 27 and CurcumaOS are installed completely from here: ULLI asks for the user account and
+writes the finished system to the disk, without a live environment. Linux Mint 27 can also replace
+everything on the disk this system runs from: the computer restarts into an installer in memory.
 
 Boot strategy:
   - Optional rEFInd boot manager on a dedicated FAT32 partition with ext4 driver
@@ -20,6 +24,898 @@ Requirements:
 """
 
 import os, sys
+
+# ─── direct installation (runs as root) ─────────────────────────────────────
+# CurcumaOS and Linux Mint 27 are installed without a live session. The installer
+# is run from the mounted image, in namespaces of its own: its mounts and processes
+# are gone when it ends, and package scripts cannot see or stop anything on this
+# system. The CurcumaOS image contains an installer that needs no screen. For the
+# original Linux Mint image ULLI brings one: it drives the engine of Mint's own
+# installer. It is kept in direct-install/mint-install.py and copied here by embed.py.
+
+MINT_INSTALLER = r"""#!/usr/bin/python3 -u
+<QUOTES>Install Linux Mint 27 without asking anything, from a file written by ULLI.
+
+The original Mint image is used as it is. It already contains the engine of
+Mint's graphical installer; this program makes a changed copy of that engine in
+memory and drives it, in one of two places:
+
+  live boot  ULLI on Windows puts this file on the boot partition and starts it
+             with "systemd.run=" on the kernel command line. The answers are in
+             /cdrom/ulli/install.json. The computer restarts at the end.
+  chroot     ULLI on Linux runs it inside the mounted image, with
+             --config FILE --chroot.
+
+Only the partitions named in the file are touched. The root partition is
+formatted. The EFI partition is kept as it is, apart from the boot loader.
+
+With "erase_disk" in the file, the whole disk is erased instead, even if this
+installation was started from it. The live system must then run from memory
+(start option "toram"). Nothing is erased before all of this is certain: the
+image is in memory, the disk is the one chosen in ULLI, nothing uses it, and the
+answers are gone from the disk, so that another start cannot erase it again.
+Progress is printed as "PROGRESS <percent> <text>".
+
+This file is embedded in ulli-linux.py and ulli-windows.ps1. After a change run
+embed.py in this folder.
+<QUOTES>
+import argparse, glob, json, os, re, shutil, subprocess, sys, tempfile, time, traceback
+from types import SimpleNamespace
+
+ENGINE = "/usr/lib/live-installer"
+NAME = "Linux Mint"
+STARTER = "LinuxMint27"        # the folder on the Windows EFI partition
+CONFIG = "/cdrom/ulli/install.json"
+ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+MIN_ROOT_BYTES = 15 * 1000 ** 3
+MIN_FREE_MEMORY = 1000 ** 3    # to install with, once the image is in memory
+
+
+class InstallError(Exception):
+    pass
+
+
+# --- the answers -------------------------------------------------------------
+
+def load_config(path):
+    <QUOTES>Read and check the answers. They end up in shell commands: allow nothing unexpected.<QUOTES>
+    with open(path, encoding="utf-8-sig") as f:
+        c = json.load(f)
+    rules = {
+        "username": r"[a-z_][a-z0-9_-]{0,31}",
+        "password_hash": r"\$(6|y)\$[A-Za-z0-9./$=]{20,200}",
+        "hostname": r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+        "language": r"[a-z]{2,3}_[A-Z]{2}(@[a-z]+)?",
+        "timezone": r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}",
+        "keyboard_layout": r"[a-z]{2,8}(,[a-z]{2,8})*",
+        "keyboard_variant": r"[A-Za-z0-9_,-]{0,60}",
+        "root_partuuid": r"[0-9a-f-]{8,36}",
+        "efi_partuuid": r"[0-9a-f-]{8,36}",
+        "filesystem": r"ext4|btrfs",
+    }
+    c.setdefault("keyboard_variant", ""); c.setdefault("filesystem", "btrfs")
+    erase = c.get("erase_disk")
+    if erase is not None:
+        if not isinstance(erase, dict) or type(erase.get("size")) is not int:
+            raise InstallError("The setting 'erase_disk' is not valid.")
+        for key in ("id", "partition", "medium"):
+            erase[key] = str(erase.get(key, "")).strip("{}").lower()
+            if not re.fullmatch(r"[0-9a-f-]{8,36}", erase[key]):
+                raise InstallError("The setting 'erase_disk' is not valid.")
+        del rules["root_partuuid"], rules["efi_partuuid"]
+        c["root_partuuid"], c["efi_partuuid"] = "", ""
+    for key in ("root_partuuid", "efi_partuuid"):
+        c[key] = str(c.get(key, "")).strip("{}").lower()
+    for key, rule in rules.items():
+        if not isinstance(c.get(key), str) or not re.fullmatch(rule, c[key]):
+            raise InstallError(f"The setting '{key}' is missing or not valid.")
+    name = c.get("real_name") or c["username"]
+    if not isinstance(name, str) or re.search(r"[:,=\x00-\x1f\x7f]", name) or len(name) > 100:
+        raise InstallError("The setting 'real_name' is not valid.")
+    c["real_name"] = name
+    if not os.path.isfile("/usr/share/zoneinfo/" + c["timezone"]):
+        raise InstallError(f"Unknown time zone: {c['timezone']}")
+    reserved = {line.split(":")[0] for f in ("/etc/passwd", "/etc/group") for line in open(f)}
+    if c["username"] in reserved - {c.get("live_user", "mint")}:
+        raise InstallError(f"The user name '{c['username']}' is reserved by the system.")
+    # Windows' own EFI partition, where ULLI put the loader that started this installation
+    c["starter_partuuid"] = str(c.get("starter_partuuid") or "").strip("{}").lower()
+    if not re.fullmatch(r"([0-9a-f-]{8,36})?", c["starter_partuuid"]):
+        raise InstallError("The setting 'starter_partuuid' is not valid.")
+    if erase is None and c["root_partuuid"] == c["efi_partuuid"]:
+        raise InstallError("The root and EFI partitions are the same.")
+    return c
+
+
+def device(partuuid):
+    link = f"/dev/disk/by-partuuid/{partuuid}"
+    for _ in range(30):
+        if os.path.exists(link):
+            return os.path.realpath(link)
+        time.sleep(1)
+    raise InstallError(f"The partition {partuuid} was not found.")
+
+
+def lsblk(dev, column):
+    return subprocess.run(["lsblk", "-dnbro", column, dev], capture_output=True, text=True).stdout.strip()
+
+
+def disk_and_number(dev):
+    disk = "/dev/" + lsblk(dev, "PKNAME")
+    return disk, open(f"/sys/class/block/{os.path.basename(dev)}/partition").read().strip()
+
+
+# --- erasing the whole disk --------------------------------------------------
+
+def check_erasable(erase):
+    <QUOTES>Return the disk to erase. Raise an error unless it is certainly the right one and nothing uses it.<QUOTES>
+    if subprocess.run(["findmnt", "-nro", "FSTYPE", "-M", "/cdrom"], capture_output=True, text=True).stdout.strip() != "tmpfs":
+        raise InstallError("The computer does not have enough free memory to hold the installer.")
+    with open("/proc/meminfo") as f:
+        available = int(re.search(r"^MemAvailable:\s+(\d+)", f.read(), re.M)[1]) * 1024
+    print(f" --> {available // 1000 ** 2} MB of memory are left")
+    if available < MIN_FREE_MEMORY:
+        raise InstallError("The computer does not have enough memory left to install.")
+    disk, _ = disk_and_number(device(erase["partition"]))
+    rows = subprocess.run(["lsblk", "-dnbro", "PATH,SIZE,PTUUID"], capture_output=True, text=True).stdout.splitlines()
+    same = [row.split(" ") for row in rows if row.lower().endswith(" " + erase["id"])]
+    if len(same) != 1 or same[0][0] != disk:
+        raise InstallError("The disk to erase could not be identified with certainty.")
+    if abs(int(same[0][1]) - erase["size"]) > erase["size"] / 100:
+        raise InstallError("The disk to erase does not have the expected size.")
+    if int(same[0][1]) < MIN_ROOT_BYTES + 1000 ** 3:
+        raise InstallError("The disk is too small.")
+    # The live system may have started to use swap space or volumes it found there
+    for line in subprocess.run(["lsblk", "-nrpo", "PATH", disk], capture_output=True, text=True).stdout.split():
+        subprocess.run(["swapoff", line], stderr=subprocess.DEVNULL)
+    subprocess.run("vgchange -an; mdadm --stop --scan", shell=True, stderr=subprocess.DEVNULL)
+    for _ in range(10):
+        try:
+            # Only succeeds if no partition of the disk is mounted or used in another way
+            os.close(os.open(disk, os.O_RDWR | os.O_EXCL))
+            return disk
+        except OSError as error:
+            print(f"{disk}: {error}")
+            time.sleep(1)
+    raise InstallError(f"{disk} is still in use.")
+
+
+def disarm(erase):
+    <QUOTES>Delete the answers from the disk, so that starting the installer again cannot erase anything.<QUOTES>
+    folder = "/run/ulli-medium"
+    os.makedirs(folder, exist_ok=True)
+    if subprocess.run(["mount", device(erase["medium"]), folder]).returncode:
+        raise InstallError("The partition that started the installation could not be opened.")
+    try:
+        found = False
+        # ulli.img and boot/grub: from ULLI on Linux
+        for path in ("ulli/install.json", f"EFI/{STARTER}/ulli.img", "boot/grub/grub.cfg"):
+            if os.path.exists(f"{folder}/{path}") and (found or not path.startswith("boot")):
+                os.unlink(f"{folder}/{path}")
+                found = True
+        if not found:
+            raise InstallError("The answers were not found where ULLI put them.")
+        os.sync()
+    except OSError as error:
+        raise InstallError(f"The answers could not be deleted: {error}")
+    finally:
+        subprocess.run(["umount", folder])
+
+
+def erase_disk(disk):
+    <QUOTES>Create an EFI and a root partition on the empty disk. Return both and the identifiers of the old partitions.<QUOTES>
+    def partitions(column):
+        out = subprocess.run(["lsblk", "-nrpo", f"TYPE,{column}", disk], capture_output=True, text=True).stdout
+        return [line.split(" ")[1] for line in out.splitlines() if re.match(r"part \S", line)]
+    old = [partuuid.lower() for partuuid in partitions("PARTUUID")]
+    for path in partitions("PATH") + [disk]:
+        subprocess.run(["wipefs", "-qaf", path])
+    table = f"label: gpt\nsize=512MiB, type={ESP_TYPE}\ntype=L\n"
+    if subprocess.run(["sfdisk", "--wipe", "always", "--wipe-partitions", "always", disk], input=table, text=True).returncode:
+        raise InstallError(f"The new partitions could not be created on {disk}.")
+    subprocess.run(["udevadm", "settle", "-t", "30"])
+    new = partitions("PATH")
+    if len(new) != 2 or subprocess.run(["mkfs.fat", "-F", "32", "-n", "MINTEFI", new[0]]).returncode:
+        raise InstallError("The EFI partition could not be created.")
+    subprocess.run(["udevadm", "trigger", "--settle", *new])
+    return new[1], new[0], old
+
+
+# --- the engine --------------------------------------------------------------
+
+def prepare_engine():
+    <QUOTES>Copy Mint's installer to memory, with btrfs as the default, a swap file on btrfs and faster unpacking.<QUOTES>
+    folder = tempfile.mkdtemp(prefix="ulli-engine-", dir="/run")
+    shutil.copytree(ENGINE, folder, dirs_exist_ok=True)
+
+    def change(name, *pairs):
+        with open(f"{folder}/{name}", encoding="utf-8") as f:
+            text = f.read()
+        for old, new in pairs:
+            if text.count(old) != 1:
+                raise InstallError("This is not the image of Linux Mint 27 that ULLI knows.")
+            text = text.replace(old, new)
+        with open(f"{folder}/{name}", "w", encoding="utf-8") as f:
+            f.write(text)
+
+    change("installer.py",
+    ('    def create_swapfile(self):\n', '''    def create_btrfs_swapfile(self, size):
+        # ULLI: a swap file needs a subvolume without snapshots and a file without copy-on-write
+        device = subprocess.getoutput("findmnt -nvo SOURCE /target").strip()
+        top = "/target/swap"
+        os.system("mkdir -p %s" % top)
+        if os.system("mount -t btrfs -o subvolid=5 %s %s" % (device, top)) != 0:
+            return False
+        if not os.path.isdir(top + "/@swap"):
+            os.system("btrfs subvolume create %s/@swap" % top)
+        os.system("umount %s" % top)
+        if os.system("mount -t btrfs -o subvol=@swap %s %s" % (device, top)) != 0:
+            return False
+        # Another system on this partition may use the file already: share it
+        if os.path.isfile(self.swapfile_path):
+            return True
+        return os.system("btrfs filesystem mkswapfile --size %dm %s" % (size, self.swapfile_path)) == 0
+
+    def create_swapfile(self):
+'''),
+    ('        path = "/target/swapfile"\n        self.swapfile_created = (os.system("fallocate -l %dM %s" % (size, path)) == 0\n',
+     '''        self.swapfile_btrfs = subprocess.getoutput("findmnt -no FSTYPE /target").strip() == "btrfs"
+        self.swapfile_path = path = "/target/swap/swapfile" if self.swapfile_btrfs else "/target/swapfile"
+        if self.swapfile_btrfs:
+            self.swapfile_created = self.create_btrfs_swapfile(size)
+        else:
+            self.swapfile_created = (os.system("fallocate -l %dM %s" % (size, path)) == 0
+'''),
+    ('''        output = subprocess.getoutput("LANG=C filefrag -v %s" % path)
+        try:
+''', '''        output = subprocess.getoutput("LANG=C filefrag -v %s" % path)
+        if self.swapfile_btrfs:
+            # filefrag shows btrfs' own addresses, not the place on the disk
+            output = subprocess.getoutput("btrfs inspect-internal map-swapfile -r %s" % path).strip()
+        try:
+            if self.swapfile_btrfs:
+                output = "blocks of 4096 bytes\\n   0:  0.. 0:  %d.. 0:" % int(output)
+'''),
+    ('''                fstab.write("# /swapfile\\n")
+                fstab.write("/swapfile none   swap sw 0 0\\n")
+''', '''                path = self.swapfile_path[len("/target"):]
+                fstab.write("# %s\\n" % path)
+                if self.swapfile_btrfs:
+                    uuid = subprocess.getoutput("findmnt -no UUID /target").strip()
+                    fstab.write("UUID=%s /swap  btrfs subvol=@swap,defaults,noatime 0 0\\n" % uuid)
+                fstab.write("%s none   swap sw 0 0\\n" % path)
+'''),
+    ('        # write MBR (grub)\n', '''        # ULLI: GRUB cannot write to btrfs, so it cannot note a failed start. It would
+        # show its menu for 30 seconds every time instead
+        if subprocess.getoutput("findmnt -no FSTYPE -T /target/boot").strip() == "btrfs":
+            os.makedirs("/target/etc/default/grub.d", exist_ok=True)
+            with open("/target/etc/default/grub.d/63_ulli-btrfs.cfg", "w") as f:
+                f.write("GRUB_RECORDFAIL_TIMEOUT=5\\n")
+
+        # write MBR (grub)
+'''),
+    ("        rsync = subprocess.Popen(", '''        # ULLI: unpack in parallel, rsync completes the result
+        unpacked = 0
+        unsquashfs = subprocess.Popen(["unsquashfs", "-f", "-percentage", "-excludes", "-d", DEST, media] + EXCLUDE_DIRS,
+                                      encoding='utf-8', errors='ignore', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in unsquashfs.stdout:
+            if line.strip().isdigit():
+                unpacked = min(int(line), 100)
+                self.update_progress(unpacked, False, False, _("Copying files..."))
+        print("unsquashfs exited with returncode: " + str(unsquashfs.wait()))
+        rsync = subprocess.Popen('''),
+    ("percentage = int(float(num_copied) / float(num_files) * 100)",
+     "percentage = max(unpacked, int(float(num_copied) / float(num_files) * 100))"))
+    sys.path.insert(0, folder)
+
+
+# --- progress ----------------------------------------------------------------
+
+class Progress:
+    def __init__(self, splash):
+        self.splash, self.last, self.first, self.span = splash, (0, None), 0, 60
+        if splash:
+            self.prepare_splash()
+            self.plymouth("change-mode", "--system-upgrade")
+
+    def prepare_splash(self):
+        <QUOTES>Mint's start-up screen covers the progress bar with its logo and hides messages. Change that in memory.<QUOTES>
+        theme = "/usr/share/plymouth/themes/mint-logo/mint-logo.plymouth"
+        try:
+            with open(theme) as f:
+                head, tail = f.read().split("[system-upgrade]")
+            head = head.replace("WatermarkVerticalAlignment=.5", "WatermarkVerticalAlignment=.2")
+            tail = tail.replace("SuppressMessages=true", "SuppressMessages=false", 1)
+            tail = tail.replace("Title=Upgrading System...", f"Title=Installing {NAME}", 1)
+            with open(theme, "w") as f:
+                f.write(head + "[system-upgrade]" + tail)
+            self.plymouth("quit")
+            for _ in range(5):
+                # The new one gives up if the old one has not ended completely
+                for _ in range(50):
+                    if subprocess.run(["pidof", "plymouthd"], stdout=subprocess.DEVNULL).returncode:
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.3)
+                subprocess.run(["systemctl", "restart", "plymouth-start.service"], timeout=30)
+                time.sleep(0.5)
+                if subprocess.run(["plymouth", "--ping"]).returncode == 0:
+                    break
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"WARNING: the progress screen could not be adapted: {error}")
+
+    def plymouth(self, *args):
+        subprocess.run(["plymouth", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def __call__(self, current, _pulse, _done, message):
+        # The engine starts again at a low number after copying: never go back
+        percent = max(self.last[0], int(self.first + self.span * current / 100))
+        if (percent, message) != self.last:
+            self.last = (percent, message)
+            print(f"PROGRESS {percent} {message}")
+            if self.splash:
+                self.plymouth("system-update", f"--progress={percent}")
+                self.plymouth("display-message", f"--text={message}")
+
+
+# --- the installation --------------------------------------------------------
+
+CLEANUP = r<QUOTES>[Unit]
+Description=Remove the installation files from the EFI partition
+RequiresMountsFor=/boot/efi
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'cd /boot/efi && rm -rf casper pool dists isolinux boot .disk efi.img md5sum.txt md5sum.README ulli autorun.inf'
+ExecStartPost=/bin/rm -f /etc/systemd/system/ulli-cleanup.service /etc/systemd/system/multi-user.target.wants/ulli-cleanup.service
+
+[Install]
+WantedBy=multi-user.target
+<QUOTES>
+
+
+def make_engine(config, root, efi, chrooted, progress):
+    from installer import InstallerEngine, Setup
+
+    class Engine(InstallerEngine):
+        def do_run_in_chroot(self, command):
+            # The password arrives already hashed
+            if command.startswith("chpasswd <"):
+                command = command.replace("chpasswd", "chpasswd -e", 1)
+            # grub-install would delete the firmware entries of other systems that are
+            # also called "ubuntu". add_firmware_entry() adds ours instead.
+            if command.startswith("grub-install "):
+                command += " --no-nvram"
+            return super().do_run_in_chroot(command)
+
+        def start_installation(self):
+            super().start_installation()
+            if not os.path.isfile("/target/etc/fstab"):
+                raise InstallError("The system files could not be copied.")
+            if chrooted:
+                # Package scripts must not start services while installing from another system
+                with open("/target/usr/sbin/policy-rc.d", "w") as f:
+                    f.write("#!/bin/sh\nexit 101\n")
+                os.chmod("/target/usr/sbin/policy-rc.d", 0o755)
+
+        def copy_logs(self):
+            # The last step of the engine before it unmounts the new system
+            super().copy_logs()
+            if chrooted:
+                os.unlink("/target/usr/sbin/policy-rc.d")
+            esp = "/target/boot/efi"
+            os.makedirs(f"{esp}/EFI/BOOT", exist_ok=True)
+            for source, name in (("shimx64.efi", "bootx64.efi"), ("grubx64.efi", "grubx64.efi"), ("mmx64.efi", "mmx64.efi")):
+                shutil.copyfile(f"{esp}/EFI/ubuntu/{source}", f"{esp}/EFI/BOOT/{name}")
+            if not chrooted and not config.get("erase_disk"):
+                unit = "/target/etc/systemd/system/ulli-cleanup.service"
+                with open(unit, "w") as f:
+                    f.write(CLEANUP)
+                wants = "/target/etc/systemd/system/multi-user.target.wants"
+                os.makedirs(wants, exist_ok=True)
+                os.symlink("/etc/systemd/system/ulli-cleanup.service", f"{wants}/ulli-cleanup.service")
+            self.verify()
+
+        def verify(self):
+            <QUOTES>The engine ignores most failures: check the result before calling it a success.<QUOTES>
+            def text(path):
+                with open("/target" + path, errors="replace") as f:
+                    return f.read()
+            shadow = {l.split(":")[0]: l.split(":")[1] for l in text("/etc/shadow").splitlines()}
+            uuid = lsblk(root, "UUID")
+            kernels = glob.glob("/target/boot/vmlinuz-*")
+            checks = {
+                "the user account": shadow.get(config["username"]) == config["password_hash"],
+                "the administrator group": re.search(rf"^sudo:.*[:,]{re.escape(config['username'])}(,|$)", text("/etc/group"), re.M),
+                "the file system table": uuid and uuid in text("/etc/fstab"),
+                "the kernel": kernels and all(os.path.getsize(k) > 5e6 for k in kernels),
+                "the start-up image": all(os.path.isfile(k.replace("vmlinuz", "initrd.img")) and
+                                          os.path.getsize(k.replace("vmlinuz", "initrd.img")) > 2e7 for k in kernels),
+                "the boot menu": uuid and uuid in text("/boot/grub/grub.cfg"),
+                "the boot loader": uuid and uuid in text("/boot/efi/EFI/ubuntu/grub.cfg"),
+                "the host name": text("/etc/hostname").strip() == config["hostname"],
+            }
+            failed = [name for name, ok in checks.items() if not ok]
+            if failed:
+                raise InstallError("These parts were not set up correctly: " + ", ".join(failed) + ".")
+            print(" --> Checked: " + ", ".join(checks))
+
+    setup = Setup()
+    setup.is_mint = True
+    setup.oem_config = False
+    setup.automated = False
+    setup.gptonefi = True
+    setup.language = config["language"]
+    setup.timezone = config["timezone"]
+    setup.keyboard_model = "pc105"
+    setup.keyboard_layout = config["keyboard_layout"]
+    setup.keyboard_variant = config["keyboard_variant"]
+    setup.real_name = config["real_name"]
+    setup.username = config["username"]
+    setup.password1 = config["password_hash"]
+    setup.hostname = config["hostname"]
+    setup.autologin = config.get("autologin") is True
+    setup.swapfile = True
+    setup.disk, _ = disk_and_number(root)
+    setup.grub_device = setup.disk
+    setup.partitions = [
+        SimpleNamespace(path=root, mount_as="/", format_as=config["filesystem"], type=config["filesystem"], keep_subvolumes=False),
+        SimpleNamespace(path=efi, mount_as="/boot/efi", format_as=None, type="vfat", keep_subvolumes=False),
+    ]
+    engine = Engine(setup)
+    engine.set_progress_hook(progress)
+    errors = []
+    engine.set_error_hook(lambda message="", **_: errors.append(message))
+    engine.errors = errors
+    return engine
+
+
+def add_firmware_entry(efi, erased=()):
+    <QUOTES>Make Linux Mint the first firmware boot entry. Drop entries to the same partition and to erased ones.<QUOTES>
+    disk, number = disk_and_number(efi)
+    partuuid = lsblk(efi, "PARTUUID").lower()
+    # A partition made by ULLI on Windows is typed as data: some firmware only looks at EFI partitions
+    subprocess.run(["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", disk, number,
+                    "ef" if lsblk(disk, "PTTYPE") == "dos" else ESP_TYPE])
+    if not os.path.isdir("/sys/firmware/efi/efivars"):
+        print("WARNING: no access to the firmware, the entry was not added.")
+        return
+    entries = subprocess.run(["efibootmgr"], capture_output=True, text=True).stdout
+    entries += subprocess.run(["efibootmgr", "-v"], capture_output=True, text=True).stdout
+    for entry in sorted(set(re.findall(rf"^Boot([0-9A-F]{{4}}).*(?:{'|'.join([partuuid, *erased])})", entries, re.M | re.I))):
+        subprocess.run(["efibootmgr", "-q", "-b", entry, "-B"])
+    result = subprocess.run(["efibootmgr", "-q", "-c", "-d", disk, "-p", number, "-L", NAME, "-l", r"\EFI\ubuntu\shimx64.efi"])
+    if result.returncode:
+        print("WARNING: the firmware entry could not be added. The computer can still start from the disk's default loader.")
+
+
+def remove_starter(config):
+    <QUOTES>Remove the loader and the firmware entry that ULLI on Windows added to start the installation.<QUOTES>
+    link = f"/dev/disk/by-partuuid/{config['starter_partuuid']}"
+    if not config["starter_partuuid"] or not os.path.exists(link) or lsblk(os.path.realpath(link), "FSTYPE") != "vfat":
+        return
+    entries = subprocess.run(["efibootmgr", "-v"], capture_output=True, text=True).stdout
+    for entry in re.findall(rf"^Boot([0-9A-F]{{4}})\*? .*\\EFI\\{STARTER}\\", entries, re.M | re.I):
+        subprocess.run(["efibootmgr", "-q", "-b", entry, "-B"])
+    folder = "/run/ulli-starter"
+    os.makedirs(folder, exist_ok=True)
+    if subprocess.run(["mount", link, folder]).returncode == 0:
+        shutil.rmtree(f"{folder}/EFI/{STARTER}", ignore_errors=True)
+        subprocess.run(["umount", folder])
+
+
+def wait_for_network(config):
+    # Only translations are downloaded. Without a connection they are skipped.
+    subprocess.run(["systemctl", "start", "NetworkManager"])
+    if config["language"] != "en_US":
+        subprocess.run(["nm-online", "-q", "-s", "-t", "20"])
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=CONFIG)
+    parser.add_argument("--chroot", action="store_true", help="running inside the mounted image, not in a live session")
+    args = parser.parse_args()
+    if not args.chroot:
+        log = open("/var/log/live-installer.log", "a", buffering=1)
+        os.dup2(log.fileno(), 1); os.dup2(log.fileno(), 2)
+    progress = Progress(splash=not args.chroot)
+    erase, erased, touched = None, [], True
+    try:
+        progress(0, False, False, "Preparing the installation...")
+        try:
+            erase = json.load(open(args.config, encoding="utf-8-sig")).get("erase_disk")
+        except (OSError, ValueError, AttributeError):
+            pass
+        touched = not erase
+        if erase:
+            # Mint would ask to remove the medium before it restarts
+            open("/run/casper-no-prompt", "w").close()
+        if not args.chroot and not erase:
+            # The boot partition holds the live system and becomes the EFI partition of the new one
+            if subprocess.run(["mount", "-o", "remount,rw", "/cdrom"]).returncode:
+                raise InstallError("The boot partition could not be opened for writing.")
+        config = load_config(args.config)
+        if erase:
+            if args.chroot:
+                raise InstallError("A disk can only be erased from a live system in memory.")
+            disk = check_erasable(config["erase_disk"])
+            disarm(config["erase_disk"])
+            touched = True
+            progress(0, False, False, "Erasing the disk...")
+            root, efi, erased = erase_disk(disk)
+        else:
+            root, efi = device(config["root_partuuid"]), device(config["efi_partuuid"])
+        if lsblk(root, "MOUNTPOINTS") or subprocess.run(["findmnt", "-rn", "-S", root], capture_output=True).stdout:
+            raise InstallError(f"{root} is in use.")
+        if int(lsblk(root, "SIZE") or 0) < MIN_ROOT_BYTES:
+            raise InstallError(f"{root} is too small.")
+        if lsblk(efi, "FSTYPE") != "vfat":
+            raise InstallError(f"{efi} is not an EFI partition.")
+        print(f" --> Installing on {root} ({config['filesystem']}), EFI partition {efi}")
+        if not args.chroot:
+            wait_for_network(config)
+        prepare_engine()
+        engine = make_engine(config, root, efi, args.chroot, progress)
+        engine.start_installation()
+        progress.first, progress.span = 60, 38
+        engine.finish_installation()
+        if engine.errors:
+            raise InstallError(" ".join(engine.errors))
+        add_firmware_entry(efi, erased)
+        remove_starter(config)
+        os.sync()
+        progress.first, progress.span = 100, 0
+        progress(100, False, True, f"{NAME} is installed.")
+        if not args.chroot:
+            if not erase:
+                os.unlink(args.config)
+            os.sync()
+            subprocess.run(["systemctl", "--no-block", "reboot"])
+            time.sleep(120)
+        return 0
+    except Exception as error:
+        traceback.print_exc()
+        print(f"FAILED {error}")
+        if not args.chroot:
+            # Keep the log, forget the password and carry on to the desktop, where the graphical installer is
+            subprocess.run("umount -R /target; umount /source", shell=True)
+            for action in (lambda: shutil.copyfile("/var/log/live-installer.log", "/cdrom/ulli/install.log"),
+                           lambda: os.unlink(args.config)):
+                try:
+                    action()
+                except OSError:
+                    pass
+            os.sync()
+            after = "The live desktop starts" if touched else "Nothing was erased. The computer restarts"
+            # The start-up screen may still be starting: repeat the message until the time is up
+            for left in range(30, 0, -1):
+                progress.plymouth("system-update", f"--progress={max(progress.last[0], 1)}")
+                progress.plymouth("display-message", f"--text=The installation failed: {error} {after} in {left} seconds.")
+                time.sleep(1)
+            subprocess.run(["systemctl", "--no-block", *(["isolate", "graphical.target"] if touched else ["reboot"])])
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+""".replace("<QUOTES>", '"""')
+
+DIRECT_SCRIPT = r"""
+set -e
+iso=$1 work=$2
+mount -t tmpfs -o mode=755 tmpfs "$work"
+cd "$work"
+mkdir iso image upper work root
+mount -o loop,ro "$iso" iso
+mount -o loop,ro iso/casper/filesystem.squashfs image
+mount -t overlay -o lowerdir=image,upperdir=upper,workdir=work overlay root
+mount -t proc proc root/proc
+mount --bind /dev root/dev
+mount -t devpts devpts root/dev/pts
+mount -t tmpfs tmpfs root/dev/shm
+mount --rbind /sys root/sys
+mount -t tmpfs -o mode=755 tmpfs root/run
+mkdir -p root/run/udev root/cdrom
+[ ! -d /run/udev ] || mount --bind -o ro /run/udev root/run/udev
+mount --bind iso root/cdrom
+cp -L /etc/resolv.conf root/run/resolv.conf 2>/dev/null || : > root/run/resolv.conf
+rm -f root/etc/resolv.conf; cp root/run/resolv.conf root/etc/resolv.conf
+# The installer asks for the running kernel and means the one of the image
+kernel=$(ls root/usr/lib/modules | tail -n 1)
+printf '#!/bin/sh\n[ "$*" = "-r" ] && echo %s || exec /usr/bin/uname "$@"\n' "$kernel" > root/usr/local/sbin/uname
+chmod 755 root/usr/local/sbin/uname
+umask 077
+IFS= read -r answers
+printf '%s\n' "$answers" > root/run/ulli-install.json
+umask 022
+cat > root/run/ulli-install.py
+program=/run/ulli-install.py
+[ -s root/run/ulli-install.py ] || program=/usr/lib/curcumaos/auto-install.py
+[ -f "root$program" ] && [ -d root/usr/lib/live-installer ] || { echo "FAILED This image cannot be installed from ULLI."; exit 1; }
+exec chroot root /usr/bin/env -i PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 \
+    /usr/bin/python3 -u "$program" --chroot --config /run/ulli-install.json < /dev/null
+"""
+
+
+def install_direct(system, iso, config, on_line):
+    """Install "curcumaos" or "mint27" from the image to the partitions named in config.
+    Calls on_line with every line of output and returns the exit code."""
+    import json, shutil, subprocess, tempfile
+    work = tempfile.mkdtemp(prefix="ulli-install-", dir="/run")
+    try:
+        proc = subprocess.Popen(
+            ["unshare", "--mount", "--pid", "--fork", "--kill-child",
+             "--propagation", "private", "sh", "-c", DIRECT_SCRIPT, "sh", iso, work],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace")
+        # The answers go through a pipe: they never touch this system's disk
+        try:
+            proc.stdin.write(json.dumps(config) + "\n" + (MINT_INSTALLER if system == "mint27" else ""))
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass    # the image could not be opened: the output says why
+        for line in proc.stdout:
+            on_line(line.rstrip("\n"))
+        return proc.wait()
+    finally:
+        os.rmdir(work)
+
+
+# ─── erasing the disk of the running system (runs as root) ───────────────────
+# The installer must run from memory for this. A small boot loader folder on the EFI
+# partition starts the image file where it lies, once: the start entry is only used for
+# the next start, so if anything goes wrong the computer returns to the present system.
+# ulli.img is added to the image's own initial RAM disk. It holds the installer and the
+# answers, opens the image file and lets go of the disk once the image is in memory.
+
+START_DIR = "EFI/LinuxMint27"
+START_LABEL = "Linux Mint 27 (erase disk)"
+ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+
+EARLY_FILES = {
+    "conf/conf.d/ulli": """echo '/scripts/ulli-open "$@"' >> /scripts/casper-premount/ORDER
+echo '[ -e /conf/param.conf ] && . /conf/param.conf' >> /scripts/casper-premount/ORDER
+echo '/scripts/ulli-close "$@"' >> /scripts/casper-bottom/ORDER
+""",
+    "scripts/ulli-open": """#!/bin/sh
+[ "$1" = prereqs ] && exit 0
+. /ulli/source
+mkdir -p /ulli-disk
+tries=0
+while [ $tries -lt 60 ]; do
+    if [ -e "/dev/disk/by-uuid/$ULLI_UUID" ] &&
+       mount -t "$ULLI_FSTYPE" -o "$ULLI_OPTIONS" "/dev/disk/by-uuid/$ULLI_UUID" /ulli-disk; then
+        if [ -f /ulli-disk/"$ULLI_ISO" ]; then
+            ln -s /ulli-disk/"$ULLI_ISO" /ulli-image.iso
+            echo "LIVEMEDIA=/ulli-image.iso" >> /conf/param.conf
+            exit 0
+        fi
+        umount /ulli-disk
+    fi
+    tries=$((tries + 1))
+    sleep 1
+done
+echo "ULLI: the image file was not found. Nothing was erased. The computer restarts." > /dev/console
+sleep 15
+reboot -f
+""",
+    "scripts/ulli-close": """#!/bin/sh
+[ "$1" = prereqs ] && exit 0
+umount /ulli-disk
+mkdir -m 700 /run/ulli
+cp /ulli/mint-install.py /ulli/install.json /run/ulli/
+exit 0
+""",
+}
+
+
+def cpio_archive(files):
+    """Pack {path: text} in the format of an initial RAM disk."""
+    out, folders = b"", set()
+    def add(name, mode, data):
+        nonlocal out
+        name = name.encode() + b"\0"
+        fields = (len(out) + 1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0)
+        out += b"070701" + b"".join(b"%08X" % n for n in fields) + name
+        out += b"\0" * (-len(out) % 4) + data
+        out += b"\0" * (-len(out) % 4)
+    for path, text in files.items():
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            folder = "/".join(parts[:i])
+            if folder not in folders:
+                folders.add(folder)
+                add(folder, 0o40755, b"")
+        add(path, 0o100755 if path.startswith("scripts/") else 0o100600, text.encode())
+    add("TRAILER!!!", 0, b"")
+    return out + b"\0" * (-len(out) % 512)
+
+
+def image_source(path):
+    """Where a file lies, if the boot loader and the early start-up can open it there.
+    Returns a dictionary, or a text that says why not. Works without root."""
+    import json, os, subprocess
+    path = os.path.realpath(path)
+    out = subprocess.run(["findmnt", "-nJ", "-o", "SOURCE,FSTYPE,UUID,FSROOT,TARGET", "--target", path],
+                         capture_output=True, text=True).stdout
+    try:
+        fs = json.loads(out)["filesystems"][0]
+    except (ValueError, LookupError):
+        return "its file system could not be identified"
+    if fs["fstype"] not in ("ext4", "btrfs", "xfs") or not fs["uuid"]:
+        return f"it is on a file system of the type {fs['fstype']}"
+    device = os.path.realpath(fs["source"].split("[")[0])
+    if subprocess.run(["lsblk", "-dno", "TYPE", device], capture_output=True, text=True).stdout.strip() != "part":
+        return "its partition is encrypted or part of a volume group"
+    if fs["fstype"] == "btrfs":
+        try:
+            if len(os.listdir(f"/sys/fs/btrfs/{fs['uuid']}/devices")) != 1:
+                return "its file system spans several disks"
+        except OSError:
+            pass
+    inside = os.path.normpath(f"{fs['fsroot']}/{os.path.relpath(path, fs['target'])}")
+    if "'" in inside or "\n" in inside:
+        return "its path contains an apostrophe"
+    return {"uuid": fs["uuid"], "fstype": fs["fstype"], "path": inside}
+
+
+def prepare_memory_start(iso, config, target_disk):
+    """Make the next start of the computer erase target_disk and install Linux Mint 27 there."""
+    import json, os, re, shutil, subprocess, tempfile
+
+    def call(*cmd):
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        if done.returncode:
+            raise RuntimeError(f"{cmd[0]} failed: {(done.stderr or done.stdout).strip()}")
+        return done.stdout.strip()
+
+    def describe(device, *columns):
+        return [call("lsblk", "-dnbro", column, device) for column in columns]
+
+    source = image_source(iso)
+    if isinstance(source, str):
+        # Bring it to the root file system, where the boot loader can read it
+        root = image_source("/")
+        if isinstance(root, str):
+            raise RuntimeError(f"The image cannot be started from here: {source}, and the system's own partition does not work either: {root}.")
+        if shutil.disk_usage("/").free < os.path.getsize(iso) + 1000 ** 3:
+            raise RuntimeError("There is not enough free space on this system for a copy of the image.")
+        copy = "/ulli-linuxmint-27.iso"
+        shutil.copyfile(iso, copy)
+        source = image_source(copy)
+        if isinstance(source, str):
+            raise RuntimeError(f"The image cannot be started from here: {source}.")
+
+    # The disk, with one of its partitions as a second proof
+    disk_id, size = describe(target_disk, "PTUUID", "SIZE")
+    parts = [line.split(" ") for line in call("lsblk", "-nrpo", "PATH,PARTTYPE,PARTUUID,FSTYPE").splitlines()]
+    parts = [part for part in parts if len(part) == 4 and part[2]]
+    def disk_of(path):
+        return "/dev/" + describe(path, "PKNAME")[0].split("\n")[0]
+    on_disk = [part for part in parts if disk_of(part[0]) == target_disk]
+    if not disk_id or not on_disk:
+        raise RuntimeError(f"{target_disk} has no partition table that can be recognized after the restart.")
+    esps = [part for part in parts if part[1].lower() in (ESP_GUID, "0xef") and part[3] == "vfat"]
+    if not esps:
+        raise RuntimeError("No EFI partition was found.")
+    mounted = [part for part in esps if subprocess.run(["findmnt", "-n", "-S", part[0]], capture_output=True).stdout]
+    esp = (mounted or [part for part in esps if part in on_disk] or esps)[0]
+
+    config = dict(config, starter_partuuid=esp[2],
+                  erase_disk={"id": disk_id, "partition": on_disk[0][2], "size": int(size), "medium": esp[2]})
+    options = "ro,subvolid=5" if source["fstype"] == "btrfs" else "ro"
+    quoted = source["path"].replace("'", "'\\''")
+    files = dict(EARLY_FILES)
+    files["ulli/source"] = (f"ULLI_UUID='{source['uuid']}'\nULLI_FSTYPE={source['fstype']}\n"
+                            f"ULLI_OPTIONS={options}\nULLI_ISO='{quoted}'\n")
+    files["ulli/install.json"] = json.dumps(config)
+    files["ulli/mint-install.py"] = MINT_INSTALLER
+
+    work = tempfile.mkdtemp(prefix="ulli-start-", dir="/run")
+    try:
+        os.mkdir(f"{work}/iso"); os.mkdir(f"{work}/esp")
+        call("mount", "-o", "loop,ro", iso, f"{work}/iso")
+        call("mount", esp[0], f"{work}/esp")
+        with open(f"{work}/iso/boot/grub/grub.cfg") as f:
+            menu = f.read()
+        kernel = re.search(r"^\s*linux\s+(\S+)\s+(.*?)\s*--\s*$", menu, re.M)
+        initrd = re.search(r"^\s*initrd\s+(\S+)", menu, re.M)
+        if not kernel or not initrd:
+            raise RuntimeError("The boot menu of this image is not the expected one.")
+        options = " ".join(o for o in kernel[2].split() if not o.startswith("iso-scan/"))
+        grub = f"""# ULLI: starts the installer in memory once
+set esp=$root
+search --no-floppy --fs-uuid --set=disk {source['uuid']}
+echo 'Loading Linux Mint 27 into memory. This takes a few minutes...'
+loopback image ($disk)'{source['path']}'
+linux (image){kernel[1]} {options} toram "systemd.run=/usr/bin/python3 -u /run/ulli/mint-install.py --config /run/ulli/install.json" systemd.run_success_action=none systemd.run_failure_action=none --
+initrd (image){initrd[1]} ($esp)/{START_DIR}/ulli.img
+boot
+echo 'The installer could not be started. Nothing was erased. The computer restarts.'
+sleep 20
+reboot
+"""
+        loaders = {"shimx64.efi": "bootx64.efi", "grubx64.efi": "grubx64.efi", "mmx64.efi": "mmx64.efi"}
+        target = f"{work}/esp/{START_DIR}"
+        remove_start_files(f"{work}/esp")
+        if os.path.exists(f"{work}/esp/boot/grub"):
+            # The boot loader takes its menu from there, wherever it lies itself
+            raise RuntimeError("The folder boot/grub on the EFI partition is used by another system.")
+        if shutil.disk_usage(f"{work}/esp").free < 10 * 1024 ** 2:
+            raise RuntimeError("The EFI partition is full. 10 MB of free space are needed.")
+        os.makedirs(target); os.makedirs(f"{work}/esp/boot/grub")
+        for name, original in loaders.items():
+            shutil.copyfile(f"{work}/iso/EFI/boot/{original}", f"{target}/{name}")
+        with open(f"{target}/ulli.img", "wb") as f:
+            f.write(cpio_archive(files))
+        with open(f"{work}/esp/boot/grub/grub.cfg", "w") as f:
+            f.write(grub)
+        os.sync()
+    finally:
+        for name in ("esp", "iso"):
+            subprocess.run(["umount", f"{work}/{name}"], capture_output=True)
+            os.rmdir(f"{work}/{name}")
+        os.rmdir(work)
+    try:
+        remove_start_entries()
+        number = open(f"/sys/class/block/{os.path.basename(esp[0])}/partition").read().strip()
+        # Not in the permanent order: only the next start uses it
+        call("efibootmgr", "-q", "--create-only", "-d", disk_of(esp[0]), "-p", number, "-L", START_LABEL,
+             "-l", "\\" + START_DIR.replace("/", "\\") + "\\shimx64.efi")
+        entry = re.search(rf"^Boot([0-9A-F]{{4}})\*? {re.escape(START_LABEL)}", call("efibootmgr"), re.M)
+        if not entry:
+            raise RuntimeError("The firmware did not accept the start entry.")
+        call("efibootmgr", "-q", "-n", entry[1])
+    except Exception:
+        cancel_memory_start()
+        raise
+
+
+def remove_start_files(esp):
+    """Delete what prepare_memory_start put on the EFI partition mounted at esp, and nothing else."""
+    import os, shutil
+    if os.path.exists(f"{esp}/{START_DIR}/ulli.img"):
+        shutil.rmtree(f"{esp}/{START_DIR}")
+    try:
+        with open(f"{esp}/boot/grub/grub.cfg") as f:
+            ours = f.read().startswith("# ULLI")
+        if ours:
+            os.unlink(f"{esp}/boot/grub/grub.cfg")
+            os.rmdir(f"{esp}/boot/grub"); os.rmdir(f"{esp}/boot")
+    except OSError:
+        pass
+
+
+def remove_start_entries():
+    import re, subprocess
+    entries = subprocess.run(["efibootmgr"], capture_output=True, text=True).stdout
+    for entry in re.findall(rf"^Boot([0-9A-F]{{4}})\*? {re.escape(START_LABEL)}", entries, re.M):
+        following = re.search(rf"^BootNext: {entry}", entries, re.M)
+        if following:
+            subprocess.run(["efibootmgr", "-q", "-N"])
+        subprocess.run(["efibootmgr", "-q", "-b", entry, "-B"])
+
+
+def cancel_memory_start():
+    """Undo prepare_memory_start: the next start is a normal one again."""
+    import os, subprocess, tempfile
+    remove_start_entries()
+    rows = subprocess.run(["lsblk", "-nrpo", "PATH,PARTTYPE,FSTYPE"], capture_output=True, text=True).stdout
+    work = tempfile.mkdtemp(prefix="ulli-start-", dir="/run")
+    try:
+        for row in rows.splitlines():
+            path, kind, fstype = (row.split(" ") + ["", ""])[:3]
+            if kind.lower() in (ESP_GUID, "0xef") and fstype == "vfat" and \
+                    subprocess.run(["mount", path, work], capture_output=True).returncode == 0:
+                remove_start_files(work)
+                subprocess.run(["umount", work])
+        os.sync()
+    finally:
+        os.rmdir(work)
+    if os.path.exists("/ulli-linuxmint-27.iso"):
+        os.unlink("/ulli-linuxmint-27.iso")
+
 
 # ─── root helper mode ────────────────────────────────────────────────────────
 # When invoked with --root-helper, run as a JSON-RPC subprocess that executes
@@ -45,7 +941,8 @@ if "--root-helper" in sys.argv:
         """Validate every JSON-RPC request before execution."""
         _t = req.get("type")
 
-        if _t not in ("run", "mkdir", "read", "write", "unlink", "exists"):
+        if _t not in ("run", "mkdir", "read", "write", "unlink", "exists", "install_direct",
+                      "prepare_memory_start", "cancel_memory_start"):
             return False, f"Unknown request type: {_t}"
 
         if _t == "run":
@@ -102,6 +999,17 @@ if "--root-helper" in sys.argv:
                 _resp = {"rc": 0}
             elif _t == "exists":
                 _resp = {"rc": 0, "exists": _os.path.exists(_req["path"])}
+            elif _t == "install_direct":
+                def _forward(_text):
+                    sys.stdout.write(_json.dumps({"line": _text}) + "\n")
+                    sys.stdout.flush()
+                _resp = {"rc": install_direct(_req["system"], _req["iso"], _req["config"], _forward)}
+            elif _t == "prepare_memory_start":
+                prepare_memory_start(_req["iso"], _req["config"], _req["disk"])
+                _resp = {"rc": 0}
+            elif _t == "cancel_memory_start":
+                cancel_memory_start()
+                _resp = {"rc": 0}
         except Exception as _e:
             _resp = {"rc": 1, "err": str(_e)}
 
@@ -115,6 +1023,7 @@ gi.require_version("Vte", "2.91")
 from gi.repository import Gtk, Gdk, GLib, Pango, Vte
 
 import subprocess, threading, hashlib, shutil, json, time, signal, re
+import pwd, secrets
 import urllib.request, urllib.error
 from pathlib import Path
 from datetime import datetime
@@ -126,6 +1035,7 @@ _is_root = os.geteuid() == 0
 MIN_BOOT_GB_EXT4  = 12
 MIN_BOOT_GB_FAT32 = 7
 MIN_LINUX_GB      = 20
+DIRECT_EFI_GB     = 1            # EFI partition of a system installed by ULLI
 MiB               = 1_048_576          # 1 MiB in bytes  (2^20)
 GiB               = 1_073_741_824      # 1 GiB in bytes  (2^30)
 
@@ -134,76 +1044,68 @@ REFIND_FILENAME = "refind-bin-0.14.2.zip"
 REFIND_MIB      = 100          # 100 MiB FAT32 partition for rEFInd
 
 DISTROS = {
-    "mint": {
-        "label":    "Linux Mint 22.3 \"Zena\" – Cinnamon  (~2.9 GB)",
-        "filename": "linuxmint-22.3-cinnamon-64bit.iso",
-        "sha256":   "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4",
-        "size_gb":  2.9,
+    "mint27": {
+        "label":    "Linux Mint 27 \"Adrien\" – Cinnamon – full installation from ULLI  (~3.3 GB)",
+        "filename": "linuxmint-27-cinnamon-64bit.iso",
+        "sha256":   "ec7a7bf20016d2fcc571f3ab677a153086d190c2a956fd15d85e822f48aabbec",
+        "size_gb":  3.3,
         "mirrors": [
-            "https://mirrors.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso",
-            "https://mirror.csclub.uwaterloo.ca/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso",
-            "https://mirrors.seas.harvard.edu/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso",
+            "https://mirrors.kernel.org/linuxmint/stable/27/linuxmint-27-cinnamon-64bit.iso",
+            "https://mirror.csclub.uwaterloo.ca/linuxmint/stable/27/linuxmint-27-cinnamon-64bit.iso",
+            "https://mirrors.seas.harvard.edu/linuxmint/stable/27/linuxmint-27-cinnamon-64bit.iso",
         ],
         "live_path": "casper/vmlinuz",
-    },
-    "cachyos": {
-        "label":    "CachyOS Desktop  (~2.6 GB)",
-        "filename": "cachyos-desktop-linux-260308.iso",
-        "sha256":   "69f1ffbded158d4d95e6567e994b1813d0d040d323742aef9f489a0b71ad1d29",
-        "size_gb":  2.6,
-        "mirrors": [
-            "https://cdn77.cachyos.org/ISO/desktop/260308/cachyos-desktop-linux-260308.iso",
-        ],
-        "live_path": "boot/vmlinuz-linux-cachyos",
-        "hybrid": True,
-    },
-    "ubuntu": {
-        "label":    "Ubuntu 24.04.4 LTS – GNOME  (~5.9 GB)",
-        "filename": "ubuntu-24.04.4-desktop-amd64.iso",
-        "sha256":   "3a4c9877b483ab46d7c3fbe165a0db275e1ae3cfe56a5657e5a47c2f99a99d1e",
-        "size_gb":  5.9,
-        "mirrors": [
-            "https://releases.ubuntu.com/24.04.4/ubuntu-24.04.4-desktop-amd64.iso",
-            "https://mirror.cs.uchicago.edu/ubuntu-releases/24.04.4/ubuntu-24.04.4-desktop-amd64.iso",
-            "https://mirrors.mit.edu/ubuntu-releases/24.04.4/ubuntu-24.04.4-desktop-amd64.iso",
-        ],
-        "live_path": "casper/vmlinuz",
-    },
-    "kubuntu": {
-        "label":    "Kubuntu 24.04.4 LTS – KDE Plasma  (~4.2 GB)",
-        "filename": "kubuntu-24.04.4-desktop-amd64.iso",
-        "sha256":   "02cda2568cb96c090b0438a31a7d2e7b07357fde16217c215e7c3f45263bcc49",
-        "size_gb":  4.2,
-        "mirrors": [
-            "https://cdimage.ubuntu.com/kubuntu/releases/24.04.4/release/kubuntu-24.04.4-desktop-amd64.iso",
-            "https://ftpmirror.your.org/pub/ubuntu/cdimage/kubuntu/releases/24.04/release/kubuntu-24.04.4-desktop-amd64.iso",
-        ],
-        "live_path": "casper/vmlinuz",
-    },
-    "debian": {
-        "label":    "Debian Live 13.3.0 – KDE  (~3.2 GB)",
-        "filename": "debian-live-13.3.0-amd64-kde.iso",
-        "sha256":   "6a162340bca02edf67e159c847cd605618a77d50bf82088ee514f83369e43b89",
-        "size_gb":  3.2,
-        "mirrors": [
-            "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.3.0-amd64-kde.iso",
-            "https://mirrors.kernel.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.3.0-amd64-kde.iso",
-        ],
-        "live_path": "live/vmlinuz",
-    },
-    "fedora": {
-        "label":    "Fedora 43 – KDE Plasma Desktop  (~3.0 GB)",
-        "filename": "Fedora-KDE-Desktop-Live-43-1.6.x86_64.iso",
-        "sha256":   "181fe3e265fb5850c929f5afb7bdca91bb433b570ef39ece4a7076187435fdab",
-        "size_gb":  3.0,
-        "mirrors": [
-            "https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/43/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-43-1.6.x86_64.iso",
-            "https://mirror.web-ster.com/fedora/releases/43/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-43-1.6.x86_64.iso",
-        ],
-        "live_path": "LiveOS/squashfs.img",
-        "hybrid": True,
+        "direct_install": True,
+        "name":     "Linux Mint 27",
+        "hostname": "mint",
+        "efi_label": "MINTEFI",
     },
 }
+
+# Images that ULLI recognizes in "Use existing ISO file", by the start of their volume name
+KNOWN_IMAGES = {
+    "CurcumaOS": {
+        "system":   "curcumaos",
+        "direct_install": True,
+        "name":     "CurcumaOS",
+        "hostname": "curcuma",
+        "efi_label": "CURCUMAEFI",
+    },
+    "Fedora": {"hybrid": True},
+    "COS_":   {"hybrid": True},      # CachyOS
+}
+
+# The installer and the image are in memory while the disk is erased
+MIN_MEMORY_GB = 6
+
+# The signed boot loader (shim 15.8) in the images of Linux Mint 27 and CurcumaOS: who signed
+# it, and its Authenticode SHA-256, which is what the firmware's lists of files contain
+STARTER_CA = "Microsoft Corporation UEFI CA 2011"
+STARTER_HASH = "98a7fb4df6de7e9c57602d7599dc56d5c84685bf61862cdc4fbf8c58ae4367b5"
+
+def secure_boot_problem(name):
+    """Why the firmware would refuse the boot loader of a directly installed system, or None."""
+    def variable(var):
+        try:
+            return Path("/sys/firmware/efi/efivars", var).read_bytes()[4:]
+        except OSError:
+            return b""
+    if variable("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c") != b"\x01":
+        return None
+    allowed = variable("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f")
+    revoked = variable("dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f")
+    digest = bytes.fromhex(STARTER_HASH)
+    if digest in revoked:
+        return (f"Secure Boot on this computer blocks the boot loader of {name}: it is on the "
+                "firmware's list of revoked files. Nothing was changed.\n\n"
+                "It can only start with Secure Boot turned off in the firmware settings (BIOS).")
+    if not allowed or STARTER_CA.encode() in allowed or digest in allowed:
+        return None
+    return (f"Secure Boot on this computer does not accept the boot loader of {name}: the firmware "
+            f"does not trust the certificate \"{STARTER_CA}\". Nothing was changed.\n\n"
+            "Open the firmware settings (BIOS; F2 at startup on many computers) and look in the Security or "
+            "Boot section for a setting like \"Microsoft 3rd Party UEFI CA\". Turn it on, then start "
+            "ULLI again. If there is no such setting, turn Secure Boot off.")
 
 # ─── unit conversion helpers ─────────────────────────────────────────────────
 #
@@ -305,6 +1207,18 @@ class PrivilegedHelper:
         resp = self._send({"type": "exists", "path": str(path)})
         return resp.get("exists", False)
 
+    def memory_start(self, kind, **values):
+        resp = self._send({"type": kind, **values})
+        if resp.get("rc") != 0:
+            raise RuntimeError(resp.get("err", "The restart could not be prepared."))
+
+    def install_direct(self, system, iso, config, on_line):
+        resp = self._send({"type": "install_direct", "system": system, "iso": iso, "config": config})
+        while "line" in resp:
+            on_line(resp["line"])
+            resp = json.loads(self.proc.stdout.readline() or '{"rc": 1}')
+        return resp["rc"]
+
     def close(self):
         if self.proc and self.proc.poll() is None:
             self.proc.stdin.close()
@@ -377,6 +1291,135 @@ def priv_unlink(path):
     else:
         PrivilegedHelper.get().unlink(path)
 
+def priv_install_direct(system, iso, config, on_line):
+    if _is_root:
+        return install_direct(system, iso, config, on_line)
+    return PrivilegedHelper.get().install_direct(system, iso, config, on_line)
+
+def priv_prepare_memory_start(iso, config, disk):
+    if _is_root:
+        prepare_memory_start(iso, config, disk)
+    else:
+        PrivilegedHelper.get().memory_start("prepare_memory_start", iso=iso, config=config, disk=disk)
+
+def priv_cancel_memory_start():
+    if _is_root:
+        cancel_memory_start()
+    else:
+        PrivilegedHelper.get().memory_start("cancel_memory_start")
+
+# ─── direct installation helpers ───────────────────────────────────────────────────────
+
+LANGUAGES = [
+    ("en_US", "English (United States)"), ("en_GB", "English (United Kingdom)"),
+    ("en_AU", "English (Australia)"), ("en_CA", "English (Canada)"), ("en_IN", "English (India)"),
+    ("en_IE", "English (Ireland)"), ("en_NZ", "English (New Zealand)"), ("en_ZA", "English (South Africa)"),
+    ("ar_EG", "العربية"), ("bg_BG", "Български"), ("bn_BD", "বাংলা"), ("ca_ES", "Català"),
+    ("cs_CZ", "Čeština"), ("da_DK", "Dansk"), ("de_DE", "Deutsch (Deutschland)"),
+    ("de_AT", "Deutsch (Österreich)"), ("de_CH", "Deutsch (Schweiz)"), ("el_GR", "Ελληνικά"),
+    ("es_ES", "Español (España)"), ("es_MX", "Español (México)"), ("es_AR", "Español (Argentina)"),
+    ("et_EE", "Eesti"), ("eu_ES", "Euskara"), ("fa_IR", "فارسی"), ("fi_FI", "Suomi"),
+    ("fr_FR", "Français (France)"), ("fr_BE", "Français (Belgique)"), ("fr_CA", "Français (Canada)"),
+    ("fr_CH", "Français (Suisse)"), ("ga_IE", "Gaeilge"), ("gl_ES", "Galego"), ("he_IL", "עברית"),
+    ("hi_IN", "हिन्दी"), ("hr_HR", "Hrvatski"), ("hu_HU", "Magyar"), ("id_ID", "Bahasa Indonesia"),
+    ("is_IS", "Íslenska"), ("it_IT", "Italiano"), ("it_CH", "Italiano (Svizzera)"), ("ja_JP", "日本語"),
+    ("ko_KR", "한국어"), ("lt_LT", "Lietuvių"), ("lv_LV", "Latviešu"), ("nb_NO", "Norsk bokmål"),
+    ("nl_NL", "Nederlands (Nederland)"), ("nl_BE", "Nederlands (België)"), ("pl_PL", "Polski"),
+    ("pt_BR", "Português (Brasil)"), ("pt_PT", "Português (Portugal)"), ("ro_RO", "Română"),
+    ("ru_RU", "Русский"), ("sk_SK", "Slovenčina"), ("sl_SI", "Slovenščina"), ("sr_RS", "Српски"),
+    ("sv_SE", "Svenska"), ("ta_IN", "தமிழ்"), ("th_TH", "ไทย"), ("tr_TR", "Türkçe"),
+    ("uk_UA", "Українська"), ("vi_VN", "Tiếng Việt"), ("zh_CN", "中文（简体）"), ("zh_TW", "中文（繁體）"),
+]
+
+# "layout" or "layout:variant"
+KEYBOARDS = [
+    ("us", "English (US)"), ("us:intl", "English (US, international)"), ("us:dvorak", "English (Dvorak)"),
+    ("us:colemak", "English (Colemak)"), ("gb", "English (UK)"), ("ie", "Irish"), ("ara", "Arabic"),
+    ("be", "Belgian"), ("br", "Portuguese (Brazil)"), ("bg", "Bulgarian"), ("ca", "French (Canada)"),
+    ("ch", "German (Switzerland)"), ("ch:fr", "French (Switzerland)"), ("cz", "Czech"), ("de", "German"),
+    ("de:nodeadkeys", "German (no dead keys)"), ("at", "German (Austria)"), ("dk", "Danish"), ("ee", "Estonian"),
+    ("es", "Spanish"), ("latam", "Spanish (Latin America)"), ("fi", "Finnish"), ("fr", "French"),
+    ("fr:bepo", "French (BÉPO)"), ("gr", "Greek"), ("hr", "Croatian"), ("hu", "Hungarian"), ("il", "Hebrew"),
+    ("in", "Indian"), ("ir", "Persian"), ("is", "Icelandic"), ("it", "Italian"), ("jp", "Japanese"),
+    ("kr", "Korean"), ("lt", "Lithuanian"), ("lv", "Latvian"), ("nl", "Dutch"), ("no", "Norwegian"),
+    ("pl", "Polish"), ("pt", "Portuguese"), ("ro", "Romanian"), ("rs", "Serbian"), ("ru", "Russian"),
+    ("se", "Swedish"), ("si", "Slovenian"), ("sk", "Slovak"), ("tr", "Turkish"), ("ua", "Ukrainian"), ("vn", "Vietnamese"),
+]
+
+RESERVED_USERS = set("""root daemon bin sys adm tty disk lp mail news uucp man proxy kmem dialout fax voice
+    cdrom floppy tape sudo audio dip www-data backup operator list irc src shadow utmp video sasl plugdev staff
+    games users nogroup nobody input kvm render sgx netdev messagebus syslog lpadmin scanner fuse sambashare
+    ssl-cert avahi pulse rtkit saned colord geoclue lightdm nm-openvpn systemd-network crontab bluetooth""".split())
+
+def sha512_crypt(password, salt=None, rounds=5000):
+    """Hash a password for /etc/shadow ("$6$…"). Python 3.13 removed its crypt module."""
+    alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    salt = salt or "".join(secrets.choice(alphabet) for _ in range(16))
+    p, s = password.encode(), salt.encode()
+    sha = lambda data: hashlib.sha512(data).digest()
+    fill = lambda block, n: (block * (n // 64 + 1))[:n]
+    b = sha(p + s + p)
+    a, n = p + s + fill(b, len(p)), len(p)
+    while n:
+        a += b if n & 1 else p
+        n >>= 1
+    a = sha(a)
+    ps, ss = fill(sha(p * len(p)), len(p)), fill(sha(s * (16 + a[0])), len(s))
+    for i in range(rounds):
+        c = ps if i & 1 else a
+        if i % 3: c += ss
+        if i % 7: c += ps
+        a = sha(c + (a if i & 1 else ps))
+    out, order = "", [(i * 22 % 63, (i * 22 + 21) % 63, (i * 22 + 42) % 63) for i in range(21)]
+    for x, y, z in order:
+        v = a[x] << 16 | a[y] << 8 | a[z]
+        out += "".join(alphabet[v >> k & 63] for k in (0, 6, 12, 18))
+    out += alphabet[a[63] & 63] + alphabet[a[63] >> 6]
+    return f"$6${salt}${out}"
+
+def known_image(path):
+    """The entry of KNOWN_IMAGES for an image, whatever the file is called. {} if there is none."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(32768 + 40)
+            volume = f.read(32).decode("ascii", "replace")
+    except OSError:
+        return {}
+    return next((image for start, image in KNOWN_IMAGES.items() if volume.startswith(start)), {})
+
+def memory_gb():
+    """The size of the memory as it is sold: the system itself sees a little less."""
+    with open("/proc/meminfo") as f:
+        return int(f.readline().split()[1]) * 1024 / GiB
+
+def find_local_iso(filename):
+    """Look for an image that is already here: the cache, ULLI's folder and its parents, Downloads."""
+    here = Path(os.path.abspath(sys.argv[0])).parent
+    folders = [Path.home() / ".cache" / "linux-installer", here, here.parent, here.parent.parent, Path.cwd()]
+    downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+    if downloads:
+        folders.append(Path(downloads))
+    for folder in folders:
+        if (folder / filename).is_file():
+            return str(folder / filename)
+    return None
+
+def system_defaults():
+    """Language, time zone and keyboard of the running system."""
+    language = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "en_US").split(".")[0]
+    zone = os.path.realpath("/etc/localtime").partition("/zoneinfo/")[2] or "UTC"
+    keyboard = {}
+    for path in ("/etc/default/keyboard", "/etc/vconsole.conf"):
+        try:
+            for line in open(path):
+                key, _, value = line.strip().partition("=")
+                keyboard.setdefault(key, value.strip("\"'"))
+        except OSError:
+            pass
+    layout = keyboard.get("XKBLAYOUT", "us").split(",")[0] or "us"
+    variant = keyboard.get("XKBVARIANT", "").split(",")[0]
+    return language, zone, layout + (f":{variant}" if variant else "")
+
 def sha256_file(path, progress_cb=None):
     h = hashlib.sha256()
     size = os.path.getsize(path)
@@ -441,7 +1484,7 @@ def get_all_disks():
     return disks
 
 def get_disk_partitions(disk_path):
-    code, out, _ = run(["parted", "-m", disk_path, "unit", "MiB", "print", "free"])
+    code, out, _ = run(["parted", "-s", "-m", disk_path, "unit", "MiB", "print", "free"])
     if code != 0:
         return [], "gpt", 0
     partitions = []
@@ -539,7 +1582,7 @@ def get_disk_layout_text(disk_path):
         code, mnt_out, _ = run(["findmnt", "-n", "-o", "TARGET", dev_path])
         mount_info = ""
         if code == 0 and mnt_out.strip():
-            mountpoint = mnt_out.strip()
+            mountpoint = ", ".join(mnt_out.split("\n"))
             total, free = get_partition_usage(dev_path)
             if total and free:
                 mount_info = f"  [mounted: {mountpoint}, Free: {bytes_to_display_gb(free)} GB]"
@@ -609,8 +1652,10 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self.set_default_size(win_w, win_h)
         self.set_resizable(True)
 
-        self.selected_distro = "mint"
+        self.selected_distro = next(iter(DISTROS))
         self.custom_iso_path = ""
+        self._direct = None          # True while installing a system completely
+        self._account = None
         self.fs_info = None
         self.running = False
         self.cancel_restart = False
@@ -620,19 +1665,40 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
         self._apply_css()
         self._build_ui()
+        self._update_boot_options()
         self.show_all()
         threading.Thread(target=self._refresh_disk_info, daemon=True).start()
 
     # ── option helpers ────────────────────────────────────────────────────────
     def _boot_gb(self):
         """Return boot partition size in GB based on ext4/FAT32 toggle."""
+        if self._direct:
+            return DIRECT_EFI_GB
         if self.ext4_boot_check.get_active():
             return MIN_BOOT_GB_EXT4
         return MIN_BOOT_GB_FAT32
 
     def _use_refind(self):
         """Whether rEFInd should be installed."""
-        return self.refind_check.get_active()
+        return self.refind_check.get_active() and not self._direct
+
+    def _use_ext4_boot(self):
+        """Whether the live files go to an ext4 partition."""
+        return self.ext4_boot_check.get_active() and not self._direct
+
+    def _direct_selected(self):
+        """The description of the selected image if ULLI installs it completely, or None."""
+        if self.custom_radio.get_active():
+            image = known_image(self.custom_iso_path)
+        else:
+            image = dict(DISTROS[self.selected_distro], system=self.selected_distro)
+        return image if image.get("direct_install") else None
+
+    def _update_boot_options(self):
+        """The live partition options mean nothing when no live system is used."""
+        direct = self._direct_selected()
+        self.ext4_boot_check.set_sensitive(not direct)
+        self.refind_check.set_sensitive(not direct)
 
     # ── CSS ───────────────────────────────────────────────────────────────────
     def _apply_css(self):
@@ -663,16 +1729,10 @@ class InstallerWindow(Gtk.ApplicationWindow):
         }
         .distro-radio {
             font-family: 'IBM Plex Mono', monospace;
-            font-size: 12px; color: #000000;
+            font-size: 12px;
         }
-        .distro-radio * { color: #87b94a; }
-        .distro-radio cellview { color: #87b94a; }
-        .distro-radio:checked { color: #87b94a; }
-        .custom-iso-check {
-            font-family: 'IBM Plex Mono', monospace;
-            font-size: 12px; color: #ffffff;
-        }
-        .custom-iso-check label { color: #ffffff; }
+        .distro-radio label { color: #ffffff; }
+        .distro-radio:checked label { color: #87b94a; }
         .disk-info { font-family: monospace; font-size: 11px; color: #8892a4; }
         .fs-btrfs { color: #5bc8f5; font-weight: bold; }
         .fs-other { color: #aaaaaa; }
@@ -738,6 +1798,21 @@ class InstallerWindow(Gtk.ApplicationWindow):
         .disk-plan combobox * { color: #1a1a1a; }
         .disk-plan button { color: #1a1a1a; }
         .disk-plan button label { color: #1a1a1a; }
+        .account * { color: #1a1a1a; }
+        .account { background-color: #f5f5f5; }
+        .account entry { background-color: #ffffff; }
+        .account .problem { color: #b3261e; }
+        /* The text above is dark, so buttons must be light under dark desktop themes too */
+        .account button, .disk-plan button, .dialog-action-area button:not(.suggested-action) {
+            background-image: none; background-color: #e2e2e2; border: 1px solid #b8b8b8;
+        }
+        .account button:hover, .disk-plan button:hover,
+        .dialog-action-area button:not(.suggested-action):hover { background-color: #d6d6d6; }
+        .account menu, .disk-plan menu { background-color: #ffffff; }
+        .account menuitem:hover, .disk-plan menuitem:hover { background-color: #d6d6d6; }
+        .account button *, .account cellview { color: #1a1a1a; }
+        .account button:disabled * { color: #8a8a8a; }
+        .power-warn-area { background-color: #f5f5f5; padding: 12px; }
         .power-warn-area * { color: #000000; }
         .power-warn-area label { color: #000000; }
         """
@@ -806,21 +1881,14 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
     def _build_distro_group(self):
         outer, inner = self._group_frame("DISTRIBUTION")
-        self._distro_keys = list(DISTROS.keys())
-        self.distro_combo = Gtk.ComboBoxText()
-        self.distro_combo.get_style_context().add_class("distro-radio")
-        for key in self._distro_keys:
-            self.distro_combo.append_text(DISTROS[key]["label"])
-        self.distro_combo.set_active(0)
-        self.distro_combo.connect("changed", self._on_distro_combo_changed)
-        inner.pack_start(self.distro_combo, False, False, 2)
-
-        sep = Gtk.Separator()
-        inner.pack_start(sep, False, False, 4)
+        self.mint_radio = Gtk.RadioButton.new_with_label(None, DISTROS[self.selected_distro]["label"])
+        inner.pack_start(self.mint_radio, False, False, 2)
 
         custom_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.custom_radio = Gtk.CheckButton(label="Use existing ISO:")
-        self.custom_radio.get_style_context().add_class("custom-iso-check")
+        self.custom_radio = Gtk.RadioButton.new_with_label_from_widget(
+            self.mint_radio, "Use existing ISO file:")
+        for radio in (self.mint_radio, self.custom_radio):
+            radio.get_style_context().add_class("distro-radio")
         self.custom_radio.connect("toggled", self._on_custom_toggled)
         custom_row.pack_start(self.custom_radio, False, False, 0)
         self.custom_entry = Gtk.Entry()
@@ -915,16 +1983,11 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.ext4_boot_check.set_active(False)
 
     # ── signal handlers ───────────────────────────────────────────────────────
-    def _on_distro_combo_changed(self, combo):
-        idx = combo.get_active()
-        if 0 <= idx < len(self._distro_keys):
-            self.selected_distro = self._distro_keys[idx]
-
     def _on_custom_toggled(self, btn):
         on = btn.get_active()
         self.custom_entry.set_sensitive(on)
         self.browse_btn.set_sensitive(on)
-        self.distro_combo.set_sensitive(not on)
+        self._update_boot_options()
 
     def _on_browse(self, _btn):
         dlg = Gtk.FileChooserDialog(
@@ -940,8 +2003,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.custom_iso_path = dlg.get_filename()
             self.custom_entry.set_text(self.custom_iso_path)
             self.custom_entry.set_tooltip_text(self.custom_iso_path)
-            iso_name = os.path.basename(self.custom_iso_path)
-            self.custom_radio.set_label(f"Use existing ISO:  {iso_name}")
+            self._update_boot_options()
         dlg.destroy()
 
     def _on_start(self, _btn):
@@ -1027,6 +2089,153 @@ class InstallerWindow(Gtk.ApplicationWindow):
     def pulse(self):
         GLib.idle_add(self.progress.pulse)
 
+    # ── account dialog ────────────────────────────────────────────────────────
+    def _show_account_dialog(self):
+        """Ask for everything the unattended installer needs. Returns a dict or None."""
+        dialog = Gtk.Dialog(title=f"Set Up {self._distro_label}", transient_for=self, modal=True,
+                            destroy_with_parent=True)
+        area = dialog.get_content_area()
+        area.get_style_context().add_class("account")
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(grid, f"set_margin_{side}")(16)
+        area.pack_start(grid, True, True, 0)
+        rows = [0]
+
+        def row(label, widget):
+            grid.attach(Gtk.Label(label=label, xalign=1), 0, rows[0], 1, 1)
+            widget.set_hexpand(True)
+            grid.attach(widget, 1, rows[0], 1, 1)
+            rows[0] += 1
+            return widget
+
+        def combo(items, current):
+            box = Gtk.ComboBoxText()
+            for key, label in items:
+                box.append(key, label)
+            if not box.set_active_id(current):
+                if current:
+                    box.prepend(current, current)
+                box.set_active(0)
+            return box
+
+        language, zone, keyboard = system_defaults()
+        if language not in dict(LANGUAGES):
+            language = next((k for k, _ in LANGUAGES if k[:3] == language[:3]), "en_US")
+        zones = []
+        for table in ("/usr/share/zoneinfo/tzdata.zi", "/usr/share/zoneinfo/zone1970.tab", "/usr/share/zoneinfo/zone.tab"):
+            if table.endswith(".tab") and os.path.exists(table):
+                zones += [l.split("\t")[2].strip() for l in open(table) if not l.startswith("#")]
+        zones = sorted(set(zones) | {zone, "UTC"})
+
+        login = os.environ.get("SUDO_USER") or pwd.getpwuid(
+            int(os.environ.get("PKEXEC_UID", os.getuid()))).pw_name
+        try:
+            person = pwd.getpwnam(login).pw_gecos.split(",")[0] or login
+        except KeyError:
+            person = login
+        real_name = row("Your name", Gtk.Entry(text="" if login == "root" else person, max_length=80))
+        username = row("User name", Gtk.Entry(text="" if login == "root" else login, max_length=32))
+        hostname = row("Computer's name", Gtk.Entry(text=self._direct["hostname"], max_length=63))
+        password = row("Password", Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD))
+        confirm = row("Repeat the password", Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD))
+        autologin = row("", Gtk.CheckButton(label="Log in automatically"))
+        lang_box = row("Language", combo(LANGUAGES, language))
+        zone_box = row("Time zone", combo([(z, z.replace("_", " ")) for z in zones], zone))
+        key_box = row("Keyboard", combo(KEYBOARDS, keyboard))
+        fs_box = row("File system", combo([
+            ("btrfs", "btrfs – recommended, supports snapshots"),
+            ("ext4", "ext4")], "btrfs"))
+        problem = Gtk.Label(xalign=0, wrap=True, max_width_chars=50)
+        problem.get_style_context().add_class("problem")
+        grid.attach(problem, 0, rows[0], 2, 1)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        ok = dialog.add_button("Continue", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+
+        derived = [username.get_text()]
+        def on_name(_entry):
+            if username.get_text() == derived[0]:
+                words = real_name.get_text().strip().lower().split()
+                derived[0] = re.sub(r"[^a-z0-9_-]", "", words[0] if words else "").lstrip("-0123456789")[:32]
+                username.set_text(derived[0])
+
+        def check(*_args):
+            text = ""
+            if re.search(r"[:,=]", real_name.get_text()):
+                text = "Your name cannot contain  :  ,  or  ="
+            elif not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username.get_text()):
+                text = "The user name needs lower-case letters, digits, - or _, and starts with a letter."
+            elif username.get_text() in RESERVED_USERS:
+                text = "This user name is reserved by the system."
+            elif not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", hostname.get_text()):
+                text = "The computer's name can have letters, digits and hyphens."
+            elif not password.get_text():
+                text = "Choose a password."
+            elif password.get_text() != confirm.get_text():
+                text = "The passwords do not match."
+            problem.set_text(text)
+            ok.set_sensitive(not text)
+
+        real_name.connect("changed", on_name)
+        for entry in (real_name, username, hostname, password, confirm):
+            entry.connect("changed", check)
+            entry.set_activates_default(True)
+        check()
+        dialog.show_all()
+        response = dialog.run()
+        account = None
+        if response == Gtk.ResponseType.OK:
+            layout, _, variant = key_box.get_active_id().partition(":")
+            account = {
+                "version": 1,
+                "real_name": real_name.get_text().strip() or username.get_text(),
+                "username": username.get_text(),
+                "password_hash": sha512_crypt(password.get_text()),
+                "hostname": hostname.get_text(),
+                "autologin": autologin.get_active(),
+                "language": lang_box.get_active_id(),
+                "timezone": zone_box.get_active_id(),
+                "keyboard_layout": layout,
+                "keyboard_variant": variant,
+                "filesystem": fs_box.get_active_id(),
+            }
+        dialog.destroy()
+        return account
+
+    def _install_direct(self, efi_dev, linux_dev, iso_path):
+        """Install the system to the new partitions. Raises an error if anything fails."""
+        self.log(f"Installing {self._distro_label} on {linux_dev}, EFI partition {efi_dev}…")
+        run(["wipefs", "--all", linux_dev])
+        config = dict(self._account)
+        for key, dev in (("root_partuuid", linux_dev), ("efi_partuuid", efi_dev)):
+            code, out, err = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", dev])
+            if code != 0 or not out:
+                raise RuntimeError(f"Cannot read the identifier of {dev}: {err}")
+            config[key] = out
+        failure = []
+        full_log = iso_cache_dir() / "ulli-install.log"
+        with open(full_log, "w") as log:
+            def on_line(line):
+                log.write(line + "\n")
+                if line.startswith("PROGRESS "):
+                    _, percent, text = line.split(" ", 2)
+                    self.set_progress(int(percent) / 100)
+                    self.set_status(f"Installing {self._distro_label}… {percent}%  {text}")
+                    if text not in shown:
+                        shown.add(text)
+                        self.log(text)
+                elif line.startswith("FAILED "):
+                    failure.append(line[7:])
+                elif line.startswith("WARNING: "):
+                    self.log(line)
+            shown = set()
+            code = priv_install_direct(self._direct["system"], os.path.abspath(iso_path), config, on_line)
+        if code != 0:
+            raise RuntimeError((failure or ["The installer stopped."])[-1]
+                               + f" Details: {full_log}")
+        self.log(f"{self._distro_label} is installed. It is the first entry in the firmware's boot menu.")
+
     # ── disk plan dialog ────────────────────────────────────────────────────
     def _show_disk_plan(self, distro_label):
         boot_mib = gb_to_mib(self._boot_gb())
@@ -1064,15 +2273,11 @@ class InstallerWindow(Gtk.ApplicationWindow):
         dialog.set_resizable(True)
 
         raw_content = dialog.get_content_area()
-        dialog_scroll = Gtk.ScrolledWindow()
-        dialog_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        raw_content.pack_start(dialog_scroll, True, True, 0)
-
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         content.get_style_context().add_class("disk-plan")
         content.set_margin_start(16); content.set_margin_end(16)
         content.set_margin_top(12); content.set_margin_bottom(8)
-        dialog_scroll.add(content)
+        raw_content.pack_start(content, True, True, 0)
 
         title = Gtk.Label(label=f"Review Disk Changes for {distro_label}", xalign=0)
         title.set_markup(
@@ -1116,17 +2321,6 @@ class InstallerWindow(Gtk.ApplicationWindow):
         size_frame.add(size_box)
         content.pack_start(size_frame, False, False, 0)
 
-        layout_frame = Gtk.Frame(label="Current Disk Layout")
-        layout_text = Gtk.TextView()
-        layout_text.set_editable(False); layout_text.set_cursor_visible(False)
-        layout_text.set_monospace(True); layout_text.set_wrap_mode(Gtk.WrapMode.NONE)
-        layout_scroll = Gtk.ScrolledWindow()
-        layout_scroll.set_min_content_height(80)
-        layout_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        layout_scroll.add(layout_text)
-        layout_frame.add(layout_scroll)
-        content.pack_start(layout_frame, False, False, 0)
-
         strat_frame = Gtk.Frame(label="Installation Strategy")
         strat_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         strat_box.set_margin_start(8); strat_box.set_margin_end(8)
@@ -1137,30 +2331,33 @@ class InstallerWindow(Gtk.ApplicationWindow):
         strat_box.pack_start(radio_primary, False, False, 0)
         strat_box.pack_start(radio_secondary, False, False, 0)
         strat_box.pack_start(radio_wipe, False, False, 0)
+        # Only for the disk of the running system: other disks are erased without a restart
+        radio_memory = Gtk.RadioButton.new_with_label_from_widget(radio_primary, "")
+        strat_box.pack_start(radio_memory, False, False, 0)
+        memory_problem = self._memory_install_problem()
         strat_frame.add(strat_box)
         content.pack_start(strat_frame, False, False, 0)
 
-        changes_frame = Gtk.Frame(label="Planned Changes")
-        changes_text = Gtk.TextView()
-        changes_text.set_editable(False); changes_text.set_cursor_visible(False)
-        changes_text.set_monospace(True)
-        changes_scroll = Gtk.ScrolledWindow()
-        changes_scroll.set_min_content_height(60)
-        changes_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        changes_scroll.add(changes_text)
-        changes_frame.add(changes_scroll)
-        content.pack_start(changes_frame, False, False, 0)
-
-        after_frame = Gtk.Frame(label="Disk Layout After Changes")
-        after_text = Gtk.TextView()
-        after_text.set_editable(False); after_text.set_cursor_visible(False)
-        after_text.set_monospace(True)
-        after_scroll = Gtk.ScrolledWindow()
-        after_scroll.set_min_content_height(60)
-        after_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        after_scroll.add(after_text)
-        after_frame.add(after_scroll)
-        content.pack_start(after_frame, False, False, 0)
+        # All in one scrollable area, so that the buttons stay visible on small displays
+        overview = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        overview.get_style_context().add_class("disk-plan")
+        def text_section(heading):
+            frame = Gtk.Frame(label=heading)
+            text = Gtk.TextView()
+            text.set_editable(False); text.set_cursor_visible(False)
+            text.set_monospace(True); text.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            frame.add(text)
+            overview.pack_start(frame, False, False, 0)
+            return text
+        layout_text = text_section("Current Disk Layout")
+        changes_text = text_section("Planned Changes")
+        after_text = text_section("Disk Layout After Changes")
+        overview_scroll = Gtk.ScrolledWindow()
+        overview_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        overview_scroll.set_overlay_scrolling(False)      # always show that there is more
+        overview_scroll.set_min_content_height(90)
+        overview_scroll.add(overview)
+        content.pack_start(overview_scroll, True, True, 0)
 
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
         confirm_btn = dialog.add_button("Confirm & Proceed", Gtk.ResponseType.OK)
@@ -1193,17 +2390,32 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 layout_lines.append(f"  Total unallocated space: {free_gb} GB")
             layout_text.get_buffer().set_text("\n".join(layout_lines))
 
-            has_free = (free_mib >= (boot_mib + refind_mib + gb_to_mib(1)))
+            # A disk without a partition table can only be used by the wipe strategy
+            has_free = (free_mib >= (boot_mib + refind_mib + gb_to_mib(MIN_LINUX_GB if self._direct else 1))
+                        and bool(get_disk_partitions(sel_path)[0]))
             boot_gb_d = mib_to_display_gb(boot_mib)
             linux_gb_d = mib_to_display_gb(linux_mib)
-            boot_fs = "ext4" if self.ext4_boot_check.get_active() else "FAT32"
+            boot_fs = "ext4" if self._use_ext4_boot() else "FAT32"
             refind_str = f" + {REFIND_MIB} MB rEFInd" if refind_mib else ""
 
             change_lines = []
             after_lines = []
 
+            radio_memory.set_visible(is_root_disk)
+            if not is_root_disk and radio_memory.get_active():
+                radio_primary.set_active(True)
+            size_spin.set_sensitive(not radio_memory.get_active())
             if is_root_disk:
                 radio_wipe.set_visible(False)
+                too_small = sel["size_mib"] < gb_to_mib(MIN_LINUX_GB)
+                radio_memory.set_label(
+                    f"⚠ Erase the entire disk ({sel['size_gb']} GB) and install from memory – "
+                    f"this system and ALL DATA ON {sel['name']} WILL BE DESTROYED"
+                    if not memory_problem and not too_small else
+                    f"Erase the entire disk, installing from memory: not possible here. "
+                    f"{memory_problem or 'The disk is too small.'}")
+                radio_memory.get_child().set_line_wrap(True)
+                radio_memory.set_sensitive(not memory_problem and not too_small)
                 fstype = self.fs_info["fstype"] if self.fs_info else ""
                 can_shrink = (fstype == "btrfs")
 
@@ -1268,6 +2480,10 @@ class InstallerWindow(Gtk.ApplicationWindow):
                     if refind_mib:
                         after_lines.append(
                             f"  REFIND (FAT32)        {mib_to_display_gb(REFIND_MIB)} GB  ← rEFInd")
+                elif not can_shrink:
+                    plan_state["strategy"] = "blocked"
+                    change_lines.append("  Choose another disk, or erase this one."
+                                        if radio_memory.get_sensitive() else "  Choose another disk.")
                 else:
                     plan_state["strategy"] = "shrink_root"
                     plan_state["shrink_dev"] = root_dev
@@ -1374,7 +2590,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
                     radio_secondary.set_visible(False)
                     radio_secondary.set_active(False)
 
-                wipe_min = 512 + boot_mib + refind_mib + gb_to_mib(1)
+                wipe_min = 512 + boot_mib + refind_mib + gb_to_mib(MIN_LINUX_GB if self._direct else 1)
                 disk_size_ok = (sel["size_mib"] >= wipe_min)
                 radio_wipe.set_label(
                     f"⚠ Wipe & reformat entire disk ({sel['size_gb']} GB) – "
@@ -1415,11 +2631,16 @@ class InstallerWindow(Gtk.ApplicationWindow):
                     change_lines.append(
                         f"  2. Wipe {sel['name']} and create a new GPT partition table")
                     change_lines.append(f"  3. Create 512 MB EFI System Partition (ESP)")
-                    change_lines.append(
-                        f"  4. Create {boot_gb_d} GB {boot_fs} boot partition (LINUX_LIVE)")
-                    change_lines.append(
-                        f"  5. Leave ~{usable_gb} GB unallocated for Linux installer")
-                    step = 6
+                    if self._direct:
+                        usable_gb = mib_to_display_gb(sel["size_mib"] - esp_mib)
+                        change_lines.append(f"  4. Install {distro_label} in the other ~{usable_gb} GB")
+                        step = 5
+                    else:
+                        change_lines.append(
+                            f"  4. Create {boot_gb_d} GB {boot_fs} boot partition (LINUX_LIVE)")
+                        change_lines.append(
+                            f"  5. Leave ~{usable_gb} GB unallocated for Linux installer")
+                        step = 6
                     if refind_mib:
                         change_lines.append(
                             f"  {step}. Create {REFIND_MIB} MB FAT32 rEFInd partition (at end of disk)")
@@ -1428,8 +2649,9 @@ class InstallerWindow(Gtk.ApplicationWindow):
                         f"  {step}. Configure boot for {distro_label}")
 
                     after_lines.append(f"  EFI System (ESP)       0.5 GB  ← UEFI boot files")
-                    after_lines.append(
-                        f"  LINUX_LIVE ({boot_fs})    {boot_gb_d} GB  ← {distro_label}")
+                    if not self._direct:
+                        after_lines.append(
+                            f"  LINUX_LIVE ({boot_fs})    {boot_gb_d} GB  ← {distro_label}")
                     after_lines.append(
                         f"  [Unallocated – Linux]  ~{usable_gb} GB  ← for installer")
                     if refind_mib:
@@ -1487,6 +2709,19 @@ class InstallerWindow(Gtk.ApplicationWindow):
                         change_lines.append("    – Back up data, shrink/delete partitions with GParted")
                         change_lines.append("    – Re-run ULLI (it will detect the free space)")
 
+            if is_root_disk and radio_memory.get_active():
+                plan_state["strategy"] = "erase_from_memory"
+                change_lines = [
+                    "  ⚠ WARNING: This erases this system and ALL DATA on this disk!", "",
+                    f"  1. Restart into an installer that runs only in memory",
+                    f"  2. Erase {sel['name']} completely, with every system and file on it",
+                    f"  3. Create a 0.5 GB EFI partition and install {distro_label} in the rest",
+                    f"  4. Restart into {distro_label}"]
+                after_lines = [f"  EFI System (ESP)       0.5 GB",
+                               f"  {distro_label.ljust(21)}  ~{round(sel['size_gb'] - 0.5, 1)} GB  ← the new system"]
+            elif self._direct:
+                change_lines[:] = [self._direct_text(l) for l in change_lines]
+                after_lines[:] = [self._direct_text(l) for l in after_lines]
             changes_text.get_buffer().set_text("\n".join(change_lines))
             after_text.get_buffer().set_text(
                 "\n".join(after_lines) if after_lines else "(see planned changes above)")
@@ -1496,11 +2731,17 @@ class InstallerWindow(Gtk.ApplicationWindow):
         radio_primary.connect("toggled", update_all)
         radio_secondary.connect("toggled", update_all)
         radio_wipe.connect("toggled", update_all)
+        radio_memory.connect("toggled", update_all)
         size_spin.connect("value-changed", update_all)
         update_all()
 
         dialog.show_all()
-        response = dialog.run()
+        update_all()
+        while True:
+            response = dialog.run()
+            if response != Gtk.ResponseType.OK or plan_state["strategy"] != "erase_from_memory" \
+                    or self._confirm_erase(dialog, disk_entries[disk_combo.get_active()], distro_label):
+                break
         dialog.destroy()
 
         if response == Gtk.ResponseType.OK:
@@ -1513,6 +2754,101 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 "linux_mib": gb_to_mib(int(size_spin.get_value())),
             }
         return None
+
+    def _memory_install_problem(self):
+        """Why the disk of the running system cannot be erased from memory, or an empty text."""
+        if self.custom_radio.get_active() or not self._direct or self._direct["system"] != "mint27":
+            return "It is only available for the choice Linux Mint 27."
+        # The system sees less than what is installed: accept 5.4 GB and more as 6
+        if memory_gb() < MIN_MEMORY_GB * 0.9:
+            return f"It needs {MIN_MEMORY_GB} GB of memory, this computer has {memory_gb():.1f} GB."
+        if not shutil.which("efibootmgr"):
+            return "The program efibootmgr is missing."
+        problem = image_source("/")
+        if isinstance(problem, str) and isinstance(image_source(iso_cache_dir()), str):
+            return f"The start-up cannot read this system's partition: {problem}."
+        return ""
+
+    def _confirm_erase(self, parent, disk, distro_label):
+        """Name the disk and what is on it, and ask for an explicit yes."""
+        dlg = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.WARNING,
+                                buttons=Gtk.ButtonsType.NONE, text=f"Erase {disk['label'].split(' – Free')[0]}?")
+        dlg.format_secondary_text(
+            f"Everything on this disk will be deleted, including the system you are using now:\n\n"
+            + "\n".join(get_disk_layout_text(disk["path"])) +
+            f"\n\n{distro_label} will be the only system on it. This cannot be undone.\n"
+            "Copy your files to another disk first, and keep the computer plugged in.")
+        check = Gtk.CheckButton(label=f"Yes, delete everything on {disk['name']}")
+        dlg.get_message_area().pack_start(check, False, False, 8)
+        dlg.get_message_area().get_style_context().add_class("power-warn-area")
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        erase = dlg.add_button("Erase disk and install", Gtk.ResponseType.OK)
+        erase.get_style_context().add_class("destructive-action")
+        erase.set_sensitive(False)
+        check.connect("toggled", lambda c: erase.set_sensitive(c.get_active()))
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+        check.show()
+        answer = dlg.run()
+        dlg.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    def _erase_from_memory(self, disk, iso_path):
+        """Prepare the restart into the installer in memory, then restart unless it is cancelled."""
+        self.set_status("Preparing the restart…")
+        self.log("Preparing the restart into the installer in memory…")
+        priv_prepare_memory_start(os.path.abspath(iso_path), self._account, disk)
+        self.log(f"Ready. The next start erases {disk} and installs {self._distro_label}.")
+        answer, done = [None], threading.Event()
+        def ask():
+            dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                                    buttons=Gtk.ButtonsType.NONE, text="The computer restarts now")
+            dlg.add_button("Cancel, erase nothing", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Restart now", Gtk.ResponseType.OK)
+            dlg.get_message_area().get_style_context().add_class("power-warn-area")
+            left = [30]
+            def tick():
+                if left[0] <= 0:
+                    dlg.response(Gtk.ResponseType.OK)
+                    return False
+                dlg.format_secondary_text(
+                    f"In {left[0]} seconds the computer restarts, erases {disk} and installs "
+                    f"{self._distro_label}. Save your work in other programs.")
+                left[0] -= 1
+                return True
+            tick()
+            timer = GLib.timeout_add(1000, tick)
+            answer[0] = dlg.run()
+            if left[0] > 0:
+                GLib.source_remove(timer)
+            dlg.destroy()
+            done.set()
+            return False
+        GLib.idle_add(ask)
+        done.wait()
+        if answer[0] == Gtk.ResponseType.OK:
+            self.set_status("Restarting…")
+            run(["systemctl", "reboot"])
+            return
+        priv_cancel_memory_start()
+        self.log("Cancelled. Nothing was erased, and the next start is a normal one.")
+        self.set_status("Ready")
+
+    def _direct_text(self, line):
+        """Describe the plan for a system that ULLI installs itself."""
+        name = self._distro_label
+        for old, new in (
+                ("boot partition (LINUX_LIVE)", f"EFI partition for {name}"),
+                ("(LINUX_LIVE)", f"EFI partition for {name}"),
+                ("LINUX_LIVE (FAT32)", f"{name} EFI".ljust(18)),
+                ("[Unallocated – Linux]", name.ljust(21)),
+                ("← for installer", "← the new system"),
+                ("unallocated for Linux installer", f"for {name} and install it there"),
+                ("for Linux installer", f"for {name} and install it there"),
+                ("Remaining space for installer", f"Install {name} in the remaining space"),
+                ("Leave ", "Use ")):
+            line = line.replace(old, new)
+        return line.replace(f"Remaining space for {name} and install it there",
+                            f"Install {name} in the remaining space")
 
     def _show_power_warning_dialog(self):
         dlg = Gtk.MessageDialog(
@@ -1557,7 +2893,11 @@ class InstallerWindow(Gtk.ApplicationWindow):
         device = self.fs_info["device"]
         distro_key = self.selected_distro
         custom_mode = self.custom_radio.get_active()
-        distro = DISTROS[distro_key]
+        if custom_mode and not os.path.isfile(self.custom_iso_path):
+            self.log("Select an ISO file first, with \"Browse…\".", error=True)
+            self.set_status("Select an ISO file")
+            return
+        distro = known_image(self.custom_iso_path) if custom_mode else DISTROS[distro_key]
 
         self.log(f"Root device : {device}")
         self.log(f"Filesystem  : {fstype}")
@@ -1569,6 +2909,43 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.log(f"Distro      : {distro['label']}")
             distro_label = distro["label"].split("(")[0].strip()
         self._distro_label = distro_label
+
+        self._direct = self._direct_selected()
+        if self._direct:
+            self._distro_label = distro_label = self._direct["name"]
+            if not os.path.isdir("/sys/firmware/efi"):
+                self.log(f"{distro_label} can only be installed from ULLI on a computer that "
+                         "started in UEFI mode.", error=True)
+                return
+            if not custom_mode and not distro["mirrors"] and not find_local_iso(distro["filename"]):
+                self.log(f"{distro['filename']} was not found. Put it next to ULLI or in your "
+                         "Downloads folder, or choose \"Use existing ISO file\" and select it.", error=True)
+                return
+            problem = secure_boot_problem(distro_label)
+            if problem:
+                self.log(problem.replace("\n\n", " "), error=True)
+                self.set_status("Secure Boot does not accept this system")
+                def show_problem():
+                    dialog = Gtk.MessageDialog(
+                        transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                        buttons=Gtk.ButtonsType.CLOSE, text="Secure Boot would stop this installation")
+                    dialog.format_secondary_text(problem)
+                    dialog.run()
+                    dialog.destroy()
+                    return False
+                GLib.idle_add(show_problem)
+                return
+            account_event = threading.Event()
+            def ask_account():
+                self._account = self._show_account_dialog()
+                account_event.set()
+                return False
+            GLib.idle_add(ask_account)
+            account_event.wait()
+            if not self._account:
+                self.log("Installation cancelled by user.")
+                self.set_status("Ready")
+                return
 
         plan_result = [None]
         plan_event = threading.Event()
@@ -1602,7 +2979,20 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.log(f"Custom ISO: {iso_path}")
         else:
             iso_path = str(iso_cache_dir() / distro["filename"])
-            if os.path.exists(iso_path):
+            if self._direct:
+                iso_path = find_local_iso(distro["filename"])
+                if iso_path:
+                    self.log(f"Found {iso_path}")
+                    if not self._verify_checksum(iso_path, distro["sha256"]):
+                        self.log("The file is damaged or a different version. Nothing was changed. "
+                                 + ("Delete it, and ULLI downloads the right one." if distro["mirrors"] else
+                                    "Choose \"Use existing ISO file\" to install it anyway."), error=True)
+                        return
+                else:
+                    iso_path = str(iso_cache_dir() / distro["filename"])
+                    if not self._download_iso(distro, iso_path):
+                        return
+            elif os.path.exists(iso_path):
                 sz = os.path.getsize(iso_path)
                 self.log(f"Found cached ISO ({bytes_to_display_gb(sz)} GB): {iso_path}")
                 ok = self._verify_checksum(iso_path, distro["sha256"])
@@ -1615,7 +3005,18 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 if not self._download_iso(distro, iso_path):
                     return
 
+        if strategy == "wipe_disk":
+            _, source, _ = run(["findmnt", "-n", "-o", "SOURCE", "--target", iso_path])
+            if self._resolve_disk_and_part(source.strip().split("[")[0])[0] == target_disk:
+                self.log("The ISO file is on the disk that would be erased. "
+                         "Move it to another disk first.", error=True)
+                return
+
         self._boot_part_dev = None
+
+        if strategy == "erase_from_memory":
+            self._erase_from_memory(target_disk, iso_path)
+            return
 
         if strategy in ("shrink_root", "other_disk_shrink"):
             warn_event = threading.Event()
@@ -1652,7 +3053,8 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.log("Installation aborted.", error=True)
             return
 
-        if self.delete_check.get_active() and not custom_mode:
+        if self.delete_check.get_active() and not custom_mode and \
+                Path(iso_path).parent == iso_cache_dir():
             try:
                 os.unlink(iso_path)
                 self.log("ISO file deleted.")
@@ -1737,18 +3139,27 @@ class InstallerWindow(Gtk.ApplicationWindow):
                  f"({new_size_sectors} sectors)")
         self.set_status("Shrinking partition…")
 
-        sfdisk_script = f"{part_num}: size={new_size_sectors}\n"
-        rc, _, sfdisk_err = run(
-            ["sfdisk", "--no-reread", "-N", str(part_num), disk_dev],
-            input=sfdisk_script)
+        rc = 1
+        if shutil.which("sfdisk"):  # Linux Mint 27 does not install it
+            rc, _, sfdisk_err = run(
+                ["sfdisk", "--no-reread", "-N", str(part_num), disk_dev],
+                input=f"{part_num}: size={new_size_sectors}\n")
+            if rc != 0:
+                self.log(f"sfdisk resize failed: {sfdisk_err}", error=True)
         if rc != 0:
-            self.log(f"sfdisk resize failed: {sfdisk_err}", error=True)
-            self.log("Trying parted fallback…")
+            self.log("Resizing with parted…")
+            part_name = os.path.basename(_part_dev_path(disk_dev, part_num))
+            with open(f"/sys/class/block/{part_name}/start") as f:
+                start_byte = int(f.read()) * 512
+            parted = ["env", "LANG=C", "LC_ALL=C", "parted"]
+            # Let the partition table cover the whole disk first, or parted asks about that too
+            run(parted + ["-s", "-f", disk_dev, "print"])
+            # With -s parted refuses to shrink, so answer its questions instead: that the
+            # partition is in use and that shrinking can lose data
             rc2, _, parted_err = run(
-                ["env", "LANG=C", "LC_ALL=C",
-                 "parted", "---pretend-input-tty", "-s", "--", disk_dev,
-                 "resizepart", str(part_num), f"{new_part_end_mib}MiB"],
-                input="Yes\n")
+                parted + ["---pretend-input-tty", "--", disk_dev,
+                          "resizepart", str(part_num), f"{start_byte + mib_to_bytes(new_size_mib) - 1}B"],
+                input="Yes\nYes\n")
             if rc2 != 0:
                 self.log(f"Partition resize failed: {parted_err}", error=True)
                 return None
@@ -1791,14 +3202,14 @@ class InstallerWindow(Gtk.ApplicationWindow):
                  f", linux {linux_start}–{linux_end_str}")
         self.set_status("Creating partitions…")
 
-        boot_fs_hint = "ext4" if self.ext4_boot_check.get_active() else "fat32"
+        boot_fs_hint = "ext4" if self._use_ext4_boot() else "fat32"
         if is_gpt:
-            parts_cmd = ["mkpart", "LINUX_LIVE", boot_fs_hint,
+            parts_cmd = ["mkpart", "EFI" if self._direct else "LINUX_LIVE", boot_fs_hint,
                          f"{boot_start}MiB", f"{boot_end}MiB"]
             if use_refind:
                 parts_cmd += ["mkpart", "REFIND", "fat32",
                               f"{refind_start}MiB", f"{refind_end}MiB"]
-            parts_cmd += ["mkpart", "linux", "ext4",
+            parts_cmd += ["mkpart", "Linux" if self._direct else "linux", "ext4",
                           f"{linux_start}MiB", linux_end_str]
         else:
             parts_cmd = ["mkpart", "primary", boot_fs_hint,
@@ -1869,7 +3280,13 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
     def _format_and_populate_boot(self, boot_dev, iso_path, distro, distro_key):
         """Format boot_dev, mount it, copy ISO contents. Returns True on success."""
-        use_ext4 = self.ext4_boot_check.get_active()
+        if self._direct:
+            self._iso_path = iso_path
+            code, _, err = run(["mkfs.fat", "-F32", "-n", self._direct["efi_label"], boot_dev])
+            if code != 0:
+                self.log(f"mkfs.fat failed: {err}", error=True)
+            return code == 0
+        use_ext4 = self._use_ext4_boot()
         if use_ext4:
             self.set_status("Formatting boot partition ext4…")
             code, _, err = run(["mkfs.ext4", "-F", "-L", "LINUX_LIVE", boot_dev])
@@ -1894,6 +3311,9 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
     def _finalize_strategy(self, boot_dev, linux_dev, refind_dev, distro_label):
         """Install rEFInd if enabled, or set direct UEFI boot entry. Log results."""
+        if self._direct:
+            self._install_direct(boot_dev, linux_dev, self._iso_path)
+            return
         self.log(f"Boot partition ready at {boot_dev}.")
         self.log(f"Linux partition at {linux_dev} – "
                  "the installer will format this during installation.")
@@ -2368,8 +3788,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
                  f"({new_fs_size_mib} MiB, {new_fs_size_bytes} bytes)…")
         self.set_status("Shrinking btrfs filesystem (this may take a while)…")
 
-        code, out, err = run(["btrfs", "filesystem", "resize",
-                               str(new_fs_size_bytes), "/"])
+        code, out, err = self._resize_btrfs("/", new_fs_size_bytes)
         if code != 0:
             self.log(f"btrfs resize failed: {err}", error=True)
             self.log("TIP: try running 'btrfs balance start /' first.", error=True)
@@ -2498,6 +3917,50 @@ class InstallerWindow(Gtk.ApplicationWindow):
         return True
 
     # ── filesystem shrink helpers ─────────────────────────────────────────────
+    def _resize_btrfs(self, mountpoint, size_bytes):
+        """Resize a mounted btrfs. A swap file in use cannot be moved: pause it meanwhile."""
+        def fs_uuid(path):
+            return run(["findmnt", "-n", "-o", "UUID", "-T", path])[1].strip()
+
+        def offset(path):
+            code, out, _ = run(["btrfs", "inspect-internal", "map-swapfile", "-r", path])
+            return out.strip() if code == 0 else ""
+
+        with open("/proc/swaps") as f:
+            swaps = [line.split() for line in f.read().splitlines()[1:]]
+        uuid = fs_uuid(mountpoint)
+        paused = []
+        try:
+            for fields in swaps:
+                path = fields[0]
+                if fields[1] != "file" or not uuid or fs_uuid(path) != uuid:
+                    continue
+                before = offset(path)
+                self.log(f"Pausing the swap file {path}")
+                code, out, err = run(["swapoff", path])
+                if code != 0:
+                    return code, out, f"the swap file {path} is in use: {err}"
+                paused.append((path, before))
+            return run(["btrfs", "filesystem", "resize", str(size_bytes), mountpoint])
+        finally:
+            for path, before in paused:
+                code, _, err = run(["swapon", path])
+                if code != 0:
+                    self.log(f"The swap file {path} could not be switched on again: {err}", error=True)
+                after = offset(path)
+                if before and after and before != after:
+                    self._update_resume_offset(before, after)
+
+    def _update_resume_offset(self, before, after):
+        """Hibernation finds the swap file by its place on the disk, which has changed."""
+        config = "/etc/default/grub.d/62_live-installer-resume.cfg"
+        if run(["grep", "-q", f"resume_offset={before}\\b", config])[0] != 0:
+            return
+        run(["sed", "-i", f"s/resume_offset={before}\\b/resume_offset={after}/", config])
+        code, _, err = run(["update-grub"])
+        if code != 0:
+            self.log(f"Hibernation needs 'sudo update-grub' to work again: {err}", error=True)
+
     def _shrink_btrfs(self, dev, shrink_mib):
         """Shrink a btrfs filesystem by shrink_mib MiB."""
         code, mnt_out, _ = run(["findmnt", "-n", "-o", "TARGET", dev])
@@ -2533,8 +3996,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
             self.log(f"Shrinking btrfs from {bytes_to_display_gb(dev_size)} GB "
                      f"to {mib_to_display_gb(new_fs_mib)} GB ({new_fs_mib} MiB)")
             self.set_status(f"Shrinking btrfs on {dev}…")
-            code, _, err = run(["btrfs", "filesystem", "resize",
-                                 str(new_fs_bytes), mountpoint])
+            code, _, err = self._resize_btrfs(mountpoint, new_fs_bytes)
             if code != 0:
                 self.log(f"btrfs resize failed: {err}", error=True)
                 return False
@@ -2898,7 +4360,8 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 refind_start = refind_end = 0
 
             self.log(f"Creating ESP: {esp_start}–{esp_end} MiB")
-            self.log(f"Creating boot: {boot_start}–{boot_end} MiB")
+            self.log(f"Creating {self._distro_label}: rest of the disk" if self._direct else
+                     f"Creating boot: {boot_start}–{boot_end} MiB")
             if use_refind:
                 self.log(f"Creating rEFInd: {refind_start}–{refind_end} MiB")
             self.set_status("Creating partitions…")
@@ -2913,10 +4376,12 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 return False
 
             # Create boot partition
-            boot_fs_hint = "ext2" if self.ext4_boot_check.get_active() else "fat32"
+            boot_fs_hint = "ext2" if self._use_ext4_boot() else "fat32"
             code, _, err = run(["parted", "-s", "--", disk_path,
-                                "mkpart", "LINUX_LIVE", boot_fs_hint,
-                                f"{boot_start}MiB", f"{boot_end}MiB"])
+                                "mkpart", "Linux" if self._direct else "LINUX_LIVE",
+                                "ext4" if self._direct else boot_fs_hint,
+                                f"{boot_start}MiB",
+                                "100%" if self._direct else f"{boot_end}MiB"])
             if code != 0:
                 self.log(f"Failed to create boot partition: {err}", error=True)
                 return False
@@ -2993,11 +4458,15 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 self.log(f"ESP format failed: {err}", error=True)
                 return False
 
+            if self._direct:
+                self._install_direct(esp_dev, boot_dev, iso_path)
+                return True
+
             # Format LINUX_LIVE
             self.log(f"Formatting boot partition ({boot_dev})…")
             fmt_ok = False
             for attempt in range(4):
-                if self.ext4_boot_check.get_active():
+                if self._use_ext4_boot():
                     code, _, err = run(["mkfs.ext4", "-F", "-L", "LINUX_LIVE", boot_dev])
                 else:
                     code, _, err = run(["mkfs.fat", "-F32", "-n", "LINUX_LIVE", boot_dev])
@@ -3040,7 +4509,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
         # Log final layout
         self.log("")
-        boot_fs = "ext4" if self.ext4_boot_check.get_active() else "FAT32"
+        boot_fs = "ext4" if self._use_ext4_boot() else "FAT32"
         self.log(f"Disk {disk_path} wiped and reformatted:")
         self.log(f"  Partition 1: {esp_dev}  – ESP (512 MB, FAT32)")
         self.log(f"  Partition 2: {boot_dev} – LINUX_LIVE "
@@ -3069,7 +4538,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
         iso_mnt = "/mnt/linux_installer_iso_copy"
         priv_makedirs(iso_mnt)
 
-        hybrid = distro.get("hybrid", False)
+        hybrid = distro.get("hybrid", False) and shutil.which("7z") is not None
 
         if not hybrid:
             code, _, err = run(["mount", "-o", "loop,ro", iso_path, iso_mnt])
@@ -3110,8 +4579,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
                     self.log(f"rsync failed: {err}", error=True)
                     return False
 
-            if distro_key == "fedora":
-                self._patch_fedora_labels(mnt, "LINUX_LIVE")
+            self._patch_live_labels(mnt, "LINUX_LIVE")
 
         finally:
             if not hybrid:
@@ -3120,10 +4588,11 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self.log("ISO contents copied.")
         return True
 
-    def _patch_fedora_labels(self, mnt, label):
-        self.log(f"Patching Fedora boot config labels → {label}")
+    def _patch_live_labels(self, mnt, label):
+        """Fedora and its relatives look for the volume name of the image, which is not the one of the partition."""
         cfg_files = [
             f"{mnt}/EFI/BOOT/grub.cfg",
+            f"{mnt}/boot/grub/grub.cfg",
             f"{mnt}/boot/grub2/grub.cfg",
             f"{mnt}/isolinux/isolinux.cfg",
         ]
@@ -3133,9 +4602,10 @@ class InstallerWindow(Gtk.ApplicationWindow):
             content = priv_read_file(p)
             patched = re.sub(r"(root=live:(?:CD)?LABEL=)(\S+)", rf"\g<1>{label}", content)
             patched = re.sub(r"(set isolabel=)(\S+)", rf"\g<1>{label}", patched)
+            patched = re.sub(r"(archiso(?:search)?label=)(\S+)", rf"\g<1>{label}", patched)
             if patched != content:
                 priv_write_file(p, patched)
-                self.log(f"  Patched: {Path(p).name}")
+                self.log(f"Boot menu adapted to the partition name {label}: {Path(p).name}")
 
     def _update_grub(self):
         self.log("Updating GRUB…")
@@ -3186,7 +4656,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
 
     def _write_boot_instructions(self, boot_dev, linux_dev, distro_label):
         dest = Path.home() / "Desktop" / "Linux_Installer_Instructions.txt"
-        use_ext4 = self.ext4_boot_check.get_active()
+        use_ext4 = self._use_ext4_boot()
         fs_type = "ext4" if use_ext4 else "FAT32"
 
         if self._use_refind():
@@ -3242,8 +4712,8 @@ as free space and offer "Install alongside existing Linux".
 def check_deps():
     missing = []
     for tool in ["parted", "rsync", "mkfs.ext4", "mkfs.fat",
-                 "btrfs", "blkid",
-                 "sfdisk", "resize2fs", "e2fsck", "lsblk",
+                 "btrfs", "blkid", "unshare", "wipefs",
+                 "resize2fs", "e2fsck", "lsblk",
                  "ntfsresize", "unzip"]:
         if shutil.which(tool) is None:
             missing.append(tool)

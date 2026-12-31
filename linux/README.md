@@ -16,15 +16,32 @@ sudo python3 ulli-linux.py
 ---
 
 Supports:
-| Distro | Desktop |
+| Choice | Result |
 |---|---|
-| Linux Mint 22.3 "Zena" | Cinnamon |
-| Ubuntu 24.04.4 LTS | GNOME |
-| Kubuntu 24.04.4 LTS | KDE Plasma |
-| Debian Live 13.3.0 | KDE |
-| Fedora 43 | KDE Plasma |
+| Linux Mint 27 "Adrien" | Installed completely from ULLI |
+| Use existing ISO file: CurcumaOS 1.0 | Installed completely from ULLI |
+| Use existing ISO file: Fedora, Ubuntu, Kubuntu, Debian Live and others | Starts as a live system with its own installer |
 
 ---
+
+### Linux Mint 27 and CurcumaOS  →  Installed completely
+1. ULLI asks for the account, language, time zone, keyboard and file system.
+2. It makes room as described below and creates a **1 GB EFI partition** and the
+   **system partition**.
+3. It runs the installer of the image in a separate namespace, then adds a
+   firmware entry with its name. Your current system and its boot loader stay.
+4. After the next restart you log in to the finished system.
+
+The details of the last installation are in
+`~/.cache/linux-installer/ulli-install.log`.
+
+### Linux Mint 27  →  Erase the entire disk from memory
+The disk plan of the disk you are using offers this as an extra choice. ULLI
+adds a one-time firmware entry and restarts. The installer is loaded into
+memory (6 GB needed), erases **the whole disk with your current system and all
+files**, and installs Linux Mint 27. ULLI names the disk and asks first, and you
+can cancel until the restart. Needs UEFI and `efibootmgr`; not possible if the
+current system is encrypted or on LVM or RAID.
 
 ### btrfs  →  Shrink + new partition
 If your root filesystem is **btrfs**, the installer:
